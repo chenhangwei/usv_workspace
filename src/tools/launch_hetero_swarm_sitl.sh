@@ -8,8 +8,9 @@
 # 并启动 MicroXRCEAgent + 3 套 ROS2 机载控制/状态节点 + 地面站 gs_launch.py
 #
 # 用法:
-#   ./launch_hetero_swarm_sitl.sh            # 带 Gazebo GUI + 地面站 GUI
-#   ./launch_hetero_swarm_sitl.sh --headless # 无头 Gazebo + 地面站 GUI
+#   ./launch_hetero_swarm_sitl.sh            # 默认无头 Gazebo 服务端 + 地面站 GUI（省资源）
+#   ./launch_hetero_swarm_sitl.sh --gui      # 带 Gazebo GUI + 地面站 GUI
+#   ./launch_hetero_swarm_sitl.sh --headless # 显式无头 Gazebo + 地面站 GUI
 #   ./launch_hetero_swarm_sitl.sh --no-gs    # 仅启动仿真与机载 ROS2 节点
 # ==============================================================================
 set -e
@@ -17,14 +18,15 @@ set -e
 PX4_DIR="${PX4_DIR:-/home/chenhangwei/PX4-Autopilot}"
 WS_DIR="${WS_DIR:-/home/chenhangwei/usv_workspace}"
 GZ_BIN="/opt/ros/jazzy/opt/gz_tools_vendor/bin/gz"
-LOG_DIR="/tmp/hetero_swarm_sitl"
+LOG_DIR="${LOG_DIR:-${HOME}/usv_logs/hetero_swarm_sitl}"
 mkdir -p "$LOG_DIR"
 
-HEADLESS_FLAG=0
+HEADLESS_FLAG=1
 START_GS=1
 for arg in "$@"; do
   case "$arg" in
     --headless) HEADLESS_FLAG=1 ;;
+    --gui) HEADLESS_FLAG=0 ;;
     --no-gs) START_GS=0 ;;
   esac
 done
@@ -130,18 +132,27 @@ launch_ros_onboard() {
   ros2 run usv_comm usv_status_node --ros-args \
     -r __ns:="/${ns}" \
     -p usv_id:="${ns}" \
+    -p vehicle_type:="${vtype}" \
+    -p platform_mode:=3d \
     -r /fmu/out/vehicle_status_v1:="/${ns}/fmu/out/vehicle_status_v1" \
     -r /fmu/out/vehicle_local_position:="/${ns}/fmu/out/vehicle_local_position" \
     -r /fmu/out/battery_status:="/${ns}/fmu/out/battery_status" \
     -r /fmu/out/vehicle_attitude:="/${ns}/fmu/out/vehicle_attitude" \
     > "${LOG_DIR}/status_${ns}.log" 2>&1 &
   PIDS+=($!)
+
+  ros2 run usv_control log_collector --ros-args \
+    -r __ns:="/${ns}" \
+    -p vehicle_type:="${vtype}" \
+    -p platform_mode:=3d \
+    > "${LOG_DIR}/log_collector_${ns}.log" 2>&1 &
+  PIDS+=($!)
 }
 
 echo ">>> [4/5] 启动机载 ROS 2 控制与状态节点..."
-launch_ros_onboard "usv_01" "bionic_airship" 4.0 1.5
-launch_ros_onboard "usv_02" "bionic_dolphin" 1.5 0.8
-launch_ros_onboard "usv_03" "flying_sphere"  0.8 0.5
+launch_ros_onboard "usv_01" "bionic_airship" 8.0 2.5
+launch_ros_onboard "usv_02" "bionic_dolphin" 2.8 1.2
+launch_ros_onboard "usv_03" "flying_sphere"  1.5 0.8
 sleep 2
 
 # 5. 启动地面站

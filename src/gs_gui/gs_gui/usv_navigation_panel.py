@@ -94,7 +94,7 @@ class UsvNavigationPanel(QWidget):
     GROUPBOX_STYLE = """
         QGroupBox {
             font-weight: bold;
-            font-size: 16px;
+            font-size: 10pt;
             border: 1.5px solid #e67e22;
             border-radius: 5px;
             margin-top: 6px;
@@ -110,11 +110,11 @@ class UsvNavigationPanel(QWidget):
     def _get_groupbox_style(self, border_color="#e67e22"):
         """根据主题返回 QGroupBox 样式"""
         dark = is_dark_theme()
-        title_color = "#e0e0e0" if dark else "#333333"
+        title_color = "#ffffff" if dark else "#333333"
         return f"""
             QGroupBox {{
                 font-weight: bold;
-                font-size: 16px;
+                font-size: 10pt;
                 border: 1.5px solid {border_color};
                 border-radius: 5px;
                 margin-top: 6px;
@@ -222,12 +222,12 @@ class UsvNavigationPanel(QWidget):
             if w:
                 w.setStyleSheet(self._get_groupbox_style(color))
         dark = is_dark_theme()
-        key_color = "#b0b0b0" if dark else "#7f8c8d"
-        val_color = "#e0e0e0" if dark else "#34495e"
+        key_color = "#d0d7de" if dark else "#7f8c8d"
+        val_color = "#ffffff" if dark else "#34495e"
         for label in getattr(self, '_key_labels', []):
-            label.setStyleSheet(f"QLabel {{ color: {key_color}; font-weight: bold; font-size: 16px; min-width: 70px; }}")
+            label.setStyleSheet(f"QLabel {{ color: {key_color}; font-weight: bold; font-size: 10pt; min-width: 70px; }}")
         for label in getattr(self, '_value_labels', []):
-            label.setStyleSheet(f"QLabel {{ color: {val_color}; font-size: 16px; font-weight: 600; }}")
+            label.setStyleSheet(f"QLabel {{ color: {val_color}; font-size: 10pt; font-weight: 600; }}")
     
     def _setup_ui(self):
         """设置UI布局（带滚动条）"""
@@ -443,12 +443,12 @@ class UsvNavigationPanel(QWidget):
             alignment = AlignRight | AlignVCenter
         label.setAlignment(alignment)  # type: ignore[arg-type]
         dark = is_dark_theme()
-        key_color = "#b0b0b0" if dark else "#7f8c8d"
+        key_color = "#d0d7de" if dark else "#7f8c8d"
         label.setStyleSheet(f"""
             QLabel {{
                 color: {key_color};
                 font-weight: bold;
-                font-size: 16px;
+                font-size: 10pt;
                 min-width: 70px;
             }}
         """)
@@ -464,11 +464,11 @@ class UsvNavigationPanel(QWidget):
             alignment = AlignLeft | AlignVCenter
         label.setAlignment(alignment)  # type: ignore[arg-type]
         dark = is_dark_theme()
-        val_color = "#e0e0e0" if dark else "#34495e"
+        val_color = "#ffffff" if dark else "#34495e"
         label.setStyleSheet(f"""
             QLabel {{
                 color: {val_color};
-                font-size: 16px;
+                font-size: 10pt;
                 font-weight: 600;
             }}
         """)

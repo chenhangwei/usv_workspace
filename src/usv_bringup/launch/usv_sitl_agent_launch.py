@@ -46,6 +46,8 @@ VEHICLE_TYPE_ALIASES = {
     'diff_boat': 'usv_diff',
     'rover_differential': 'usv_diff',
     'flying_sphere': 'flying_sphere',
+    'vector_sphere': 'vector_sphere',
+    'flying_sphere_vector': 'vector_sphere',
     'sphere': 'flying_sphere',
     'uav': 'flying_sphere',
     'bionic_airship': 'bionic_airship',
@@ -61,9 +63,10 @@ VEHICLE_PROFILES = {
         'sim_model': 'usv_boat',
         'platform_mode': '2d',
         'use_6dof': 'false',
-        'reach_xy': '0.50',
-        'reach_z': '0.80',
+        'reach_xy': '0.80',
+        'reach_z': '1.00',
         'default_z': 0.0,
+        'grid_spacing': 3.0,
         'rl_model': 'usv_rl_policy.pt',
         'rl_cruise_speed': '0.60',
     },
@@ -72,20 +75,22 @@ VEHICLE_PROFILES = {
         'sim_model': 'bionic_airship',
         'platform_mode': '3d',
         'use_6dof': 'true',
-        'reach_xy': '4.00',
-        'reach_z': '1.50',
+        'reach_xy': '8.00',
+        'reach_z': '2.50',
         'default_z': 0.5,
+        'grid_spacing': 46.0,
         'rl_model': 'bionic_airship_rl_policy.pt',
-        'rl_cruise_speed': '1.20',
+        'rl_cruise_speed': '1.50',
     },
     'bionic_dolphin': {
         'autostart': '4023',
         'sim_model': 'bionic_dolphin',
         'platform_mode': '3d',
         'use_6dof': 'true',
-        'reach_xy': '1.50',
-        'reach_z': '0.80',
+        'reach_xy': '2.80',
+        'reach_z': '1.20',
         'default_z': 0.2,
+        'grid_spacing': 10.0,
         'rl_model': 'bionic_dolphin_rl_policy.pt',
         'rl_cruise_speed': '1.00',
     },
@@ -94,9 +99,22 @@ VEHICLE_PROFILES = {
         'sim_model': 'flying_sphere',
         'platform_mode': '3d',
         'use_6dof': 'true',
-        'reach_xy': '0.80',
-        'reach_z': '0.50',
+        'reach_xy': '1.50',
+        'reach_z': '0.80',
         'default_z': 0.2,
+        'grid_spacing': 4.5,
+        'rl_model': 'flying_sphere_rl_policy.pt',
+        'rl_cruise_speed': '0.80',
+    },
+    'vector_sphere': {
+        'autostart': '4026',
+        'sim_model': 'vector_sphere',
+        'platform_mode': '3d',
+        'use_6dof': 'true',
+        'reach_xy': '1.50',
+        'reach_z': '0.80',
+        'default_z': 0.2,
+        'grid_spacing': 4.5,
         'rl_model': 'flying_sphere_rl_policy.pt',
         'rl_cruise_speed': '0.80',
     },
@@ -127,19 +145,19 @@ def _resolve_namespace_and_instance(namespace_raw: str, instance_raw: str) -> tu
     return 'usv_01', 1
 
 
-def _default_spawn_pose(inst_id: int, default_z: float) -> tuple[str, str, str]:
-    """当未显式指定 spawn_x/y/z 时，按实例编号自动生成不重叠的网格出生点（ENU，间距 3.0m）。"""
+def _default_spawn_pose(inst_id: int, default_z: float, spacing: float = 3.0) -> tuple[str, str, str]:
+    """当未显式指定 spawn_x/y/z 时，按实例编号与机型安全尺度生成无碰撞网格出生点（ENU）。"""
     idx = max(0, inst_id - 1)
     col = idx % 5
     row = idx // 5
-    # col: 0 -> 0.0, 1 -> 3.0, 2 -> -3.0, 3 -> 6.0, 4 -> -6.0
+    # col: 0 -> 0, 1 -> +spacing, 2 -> -spacing, 3 -> +2*spacing, 4 -> -2*spacing
     if col == 0:
         y = 0.0
     elif col % 2 == 1:
-        y = 3.0 * ((col + 1) // 2)
+        y = spacing * ((col + 1) // 2)
     else:
-        y = -3.0 * (col // 2)
-    x = 0.0 if row == 0 else -3.5 * row
+        y = -spacing * (col // 2)
+    x = 0.0 if row == 0 else -(spacing * 1.15) * row
     return f'{x:.2f}', f'{y:.2f}', f'{default_z:.2f}'
 
 
@@ -225,7 +243,8 @@ def _setup_agent(context, *args, **kwargs):
     elif gui_raw != '__auto__':
         headless = gui_raw not in ('1', 'true', 'yes', 'on')
     else:
-        headless = False
+        # 默认无头模式（仅运行 Gazebo server，不弹 GUI 窗口，节省 CPU/GPU 资源）
+        headless = True
 
     standalone_raw = LaunchConfiguration('standalone_world').perform(context).strip().lower()
     if standalone_raw == '__auto__':
@@ -244,7 +263,11 @@ def _setup_agent(context, *args, **kwargs):
 
     gz_world = LaunchConfiguration('gz_world').perform(context).strip()
 
-    auto_x, auto_y, auto_z = _default_spawn_pose(inst_id, float(profile['default_z']))
+    auto_x, auto_y, auto_z = _default_spawn_pose(
+        inst_id,
+        float(profile['default_z']),
+        float(profile.get('grid_spacing', 3.0)),
+    )
     spawn_x_raw = LaunchConfiguration('spawn_x').perform(context).strip()
     spawn_y_raw = LaunchConfiguration('spawn_y').perform(context).strip()
     spawn_z_raw = LaunchConfiguration('spawn_z').perform(context).strip()
@@ -278,6 +301,7 @@ def _setup_agent(context, *args, **kwargs):
         reach_z = profile['reach_z']
 
     rl_cruise = rl_cruise_arg if (rl_cruise_arg and rl_cruise_arg != '__auto__') else profile['rl_cruise_speed']
+    enable_log_collector = LaunchConfiguration('enable_log_collector').perform(context).strip()
 
     usv_control_share = FindPackageShare('usv_control').perform(context)
     resolved_rl_model = _resolve_model_path(chosen_rl_arg, profile['rl_model'], usv_control_share)
@@ -286,7 +310,8 @@ def _setup_agent(context, *args, **kwargs):
     px4_bin = os.path.join(px4_dir, 'build', 'px4_sitl_default', 'bin', 'px4')
     gz_env = os.path.join(px4_dir, 'build', 'px4_sitl_default', 'rootfs', 'gz_env.sh')
     romfs_dir = os.path.join(px4_dir, 'build', 'px4_sitl_default', 'etc')
-    inst_dir = f'/tmp/hetero_swarm_sitl/px4_{namespace}'
+    sitl_runtime_root = os.path.expanduser('~/usv_logs/sitl_runtime')
+    inst_dir = os.path.join(sitl_runtime_root, f'px4_{namespace}')
     domain_id = LaunchConfiguration('domain_id').perform(context).strip()
     pose_str = f'{spawn_x},{spawn_y},{spawn_z},0,0,{spawn_yaw}'
 
@@ -338,6 +363,17 @@ def _setup_agent(context, *args, **kwargs):
             )
         )
 
+    # 自动检测并守护多智能体邻机聚合中继 apf_neighbor_relay_node：
+    # 仅在首个实例（start_agent 或 usv_01）且尚未运行时拉起，防止多终端并发拉起重复中继
+    if (start_agent or int(inst_id) == 1) and not _is_process_running(r'apf_neighbor_relay_node'):
+        actions.append(
+            ExecuteProcess(
+                cmd=['ros2', 'run', 'gs_gui', 'apf_neighbor_relay_node'],
+                output='screen',
+                name=f'apf_neighbor_relay_{namespace}',
+            )
+        )
+
     actions.append(
         ExecuteProcess(
             cmd=['bash', '-c', px4_cmd],
@@ -374,12 +410,32 @@ def _setup_agent(context, *args, **kwargs):
             f'rl_publish_rate:={rl_rate}',
             f'rl_cruise_speed:={rl_cruise}',
             f'rl_encounter_type:={rl_encounter}',
+            f'enable_log_collector:={enable_log_collector}',
         ],
         output='screen',
         name=f'usv_stack_{namespace}',
     )
 
     actions.append(TimerAction(period=2.5, actions=[usv_stack]))
+
+    wind_x_val = float(LaunchConfiguration('wind_x').perform(context).strip() or 0.0)
+    wind_y_val = float(LaunchConfiguration('wind_y').perform(context).strip() or 0.0)
+    wind_z_val = float(LaunchConfiguration('wind_z').perform(context).strip() or 0.0)
+    if abs(wind_x_val) > 1e-4 or abs(wind_y_val) > 1e-4 or abs(wind_z_val) > 1e-4:
+        gz_bin = '/opt/ros/jazzy/opt/gz_tools_vendor/bin/gz'
+        if not os.path.isfile(gz_bin):
+            gz_bin = 'gz'
+        wind_pub = ExecuteProcess(
+            cmd=[
+                gz_bin, 'topic', '-t', '/ocean_current',
+                '-m', 'gz.msgs.Vector3d',
+                '-p', f'x: {wind_x_val:.3f}, y: {wind_y_val:.3f}, z: {wind_z_val:.3f}',
+            ],
+            output='screen',
+            name=f'gz_wind_{namespace}',
+        )
+        actions.append(TimerAction(period=4.0, actions=[wind_pub]))
+
     return actions
 
 
@@ -391,7 +447,7 @@ def generate_launch_description():
     vehicle_type_arg = DeclareLaunchArgument(
         'vehicle_type',
         default_value='usv_diff',
-        description='载具类型: usv_diff (差速无人船) | flying_sphere (无人球) | bionic_airship (仿生飞艇) | bionic_dolphin (仿生海豚)',
+        description='载具类型: usv_diff (差速无人船) | flying_sphere (无人球) | vector_sphere (双矢量飞行球) | bionic_airship (仿生飞艇) | bionic_dolphin (仿生海豚)',
     )
     nav_mode_arg = DeclareLaunchArgument(
         'nav_mode',
@@ -413,6 +469,11 @@ def generate_launch_description():
     rl_rate_arg = DeclareLaunchArgument('rl_publish_rate', default_value='10.0', description='RL 推理频率 (Hz)')
     rl_cruise_arg = DeclareLaunchArgument('rl_cruise_speed', default_value='__auto__', description='RL 巡航速度 (m/s)')
     rl_encounter_arg = DeclareLaunchArgument('rl_encounter_type', default_value='auto', description='RL 会遇模式')
+    enable_log_collector_arg = DeclareLaunchArgument(
+        'enable_log_collector',
+        default_value='true',
+        description='是否启用 v21 导航与 RL 避让日志收集 (保存至 ~/usv_logs)',
+    )
 
     spawn_x_arg = DeclareLaunchArgument('spawn_x', default_value='__auto__', description='出生点 ENU X (m) (__auto__ 按实例号自动错位防碰撞)')
     spawn_y_arg = DeclareLaunchArgument('spawn_y', default_value='__auto__', description='出生点 ENU Y (m) (__auto__ 按实例号自动错位防碰撞)')
@@ -439,14 +500,17 @@ def generate_launch_description():
         default_value='__auto__',
         description='是否启动 MicroXRCEAgent (__auto__ 检测端口未占用时自动启动，已占用则自动复用)',
     )
-    headless_arg = DeclareLaunchArgument('headless', default_value='__auto__', description='Gazebo 无头模式 (true/false)')
-    gui_arg = DeclareLaunchArgument('gui', default_value='__auto__', description='兼容 usv_rl 风格 gui:=true/false 参数')
+    headless_arg = DeclareLaunchArgument('headless', default_value='__auto__', description='Gazebo 无头模式 (默认 true 仅运行服务端，传 false 或 gui:=true 开启界面)')
+    gui_arg = DeclareLaunchArgument('gui', default_value='__auto__', description='兼容 usv_rl 风格 gui:=true/false 参数（默认 false 无头运行）')
     standalone_world_arg = DeclareLaunchArgument(
         'standalone_world',
         default_value='__auto__',
         description='Gazebo 附着模式 (__auto__ 检测已有 gz sim 时自动附着，首台自动建世界)',
     )
     gz_world_arg = DeclareLaunchArgument('gz_world', default_value='default', description='Gazebo 世界名称')
+    wind_x_arg = DeclareLaunchArgument('wind_x', default_value='0.0', description='Gazebo 环境风速 ENU X (m/s)')
+    wind_y_arg = DeclareLaunchArgument('wind_y', default_value='0.0', description='Gazebo 环境风速 ENU Y (m/s)')
+    wind_z_arg = DeclareLaunchArgument('wind_z', default_value='0.0', description='Gazebo 环境风速 ENU Z (m/s)')
 
     set_domain_id = SetEnvironmentVariable(name='ROS_DOMAIN_ID', value=LaunchConfiguration('domain_id'))
 
@@ -467,6 +531,7 @@ def generate_launch_description():
         rl_rate_arg,
         rl_cruise_arg,
         rl_encounter_arg,
+        enable_log_collector_arg,
         spawn_x_arg,
         spawn_y_arg,
         spawn_z_arg,
@@ -483,6 +548,9 @@ def generate_launch_description():
         gui_arg,
         standalone_world_arg,
         gz_world_arg,
+        wind_x_arg,
+        wind_y_arg,
+        wind_z_arg,
         set_domain_id,
         OpaqueFunction(function=_setup_agent),
     ])

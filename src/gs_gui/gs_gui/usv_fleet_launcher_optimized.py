@@ -122,7 +122,7 @@ class UsvFleetLauncher(QDialog):
         # ============== 标题区域 ==============
         title_label = QLabel("▶️ USV 集群管理")
         title_font = QFont()
-        title_font.setPointSize(15)
+        title_font.setPointSize(10)
         title_font.setBold(True)
         title_label.setFont(title_font)
         title_label.setAlignment(Qt.AlignCenter)
@@ -239,7 +239,7 @@ class UsvFleetLauncher(QDialog):
                 background-color: #1e1e1e;
                 color: #00ff00;
                 font-family: 'Courier New', monospace;
-                font-size: 14px;
+                font-size: 10pt;
             }
         """)
         log_layout.addWidget(self.log_text)
@@ -476,7 +476,7 @@ class UsvFleetLauncher(QDialog):
                 padding: 4px 8px;
                 border-radius: 4px;
                 border: 1px solid #388e3c;
-                font-size: 14px;
+                font-size: 10pt;
                 font-weight: bold;
             }
             QPushButton:hover {
@@ -502,7 +502,7 @@ class UsvFleetLauncher(QDialog):
                 padding: 4px 8px;
                 border-radius: 4px;
                 border: 1px solid #F57C00;
-                font-size: 14px;
+                font-size: 10pt;
                 font-weight: bold;
             }
             QPushButton:hover {

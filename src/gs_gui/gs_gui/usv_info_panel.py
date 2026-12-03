@@ -53,7 +53,7 @@ class UsvInfoPanel(QWidget):
     GROUPBOX_STYLE = """
         QGroupBox {
             font-weight: bold;
-            font-size: 16px;
+            font-size: 10pt;
             border: 1.5px solid #3498db;
             border-radius: 5px;
             margin-top: 6px;
@@ -92,11 +92,11 @@ class UsvInfoPanel(QWidget):
     def _get_groupbox_style(self, border_color="#3498db"):
         """根据主题返回 QGroupBox 样式"""
         dark = is_dark_theme()
-        title_color = "#e0e0e0" if dark else "#333333"
+        title_color = "#ffffff" if dark else "#333333"
         return f"""
             QGroupBox {{
                 font-weight: bold;
-                font-size: 16px;
+                font-size: 10pt;
                 border: 1.5px solid {border_color};
                 border-radius: 5px;
                 margin-top: 6px;
@@ -213,25 +213,25 @@ class UsvInfoPanel(QWidget):
                 w.setStyleSheet(self._get_groupbox_style(color))
         # 刷新键/值标签颜色
         dark = is_dark_theme()
-        key_color = "#b0b0b0" if dark else "#7f8c8d"
-        val_color = "#e0e0e0" if dark else "#34495e"
-        id_fg = "#e0e0e0" if dark else "#2c3e50"
+        key_color = "#d0d7de" if dark else "#7f8c8d"
+        val_color = "#ffffff" if dark else "#34495e"
+        id_fg = "#ffffff" if dark else "#2c3e50"
         id_bg = "#3a3a3a" if dark else "#ecf0f1"
-        section_color = "#e0e0e0" if dark else "#2c3e50"
-        summary_color = "#aaaaaa" if dark else "#7f8c8d"
+        section_color = "#ffffff" if dark else "#2c3e50"
+        summary_color = "#d0d7de" if dark else "#7f8c8d"
         list_bg = "#2b2b2b" if dark else "#ffffff"
         list_border = "#444444" if dark else "#ecf0f1"
 
         for label in getattr(self, '_key_labels', []):
-            label.setStyleSheet(f"QLabel {{ color: {key_color}; font-weight: bold; font-size: 16px; min-width: 40px; }}")
+            label.setStyleSheet(f"QLabel {{ color: {key_color}; font-weight: bold; font-size: 10pt; min-width: 40px; }}")
         for label in getattr(self, '_value_labels', []):
-            label.setStyleSheet(f"QLabel {{ color: {val_color}; font-size: 16px; font-weight: 600; }}")
+            label.setStyleSheet(f"QLabel {{ color: {val_color}; font-size: 10pt; font-weight: 600; }}")
         if hasattr(self, 'id_label'):
-            self.id_label.setStyleSheet(f"QLabel {{ color: {id_fg}; font-weight: bold; font-size: 16px; background-color: {id_bg}; padding: 5px; border-radius: 3px; }}")
+            self.id_label.setStyleSheet(f"QLabel {{ color: {id_fg}; font-weight: bold; font-size: 10pt; background-color: {id_bg}; padding: 5px; border-radius: 3px; }}")
         for label in getattr(self, '_section_labels', []):
-            label.setStyleSheet(f"color: {section_color}; font-size: 16px; font-weight: bold; margin-top: 4px;")
+            label.setStyleSheet(f"color: {section_color}; font-size: 10pt; font-weight: bold; margin-top: 4px;")
         if hasattr(self, 'ready_summary_label'):
-            self.ready_summary_label.setStyleSheet(f"color: {summary_color}; font-size: 16px;")
+            self.ready_summary_label.setStyleSheet(f"color: {summary_color}; font-size: 10pt;")
         for lw in getattr(self, '_list_widgets', []):
             lw.setStyleSheet(f"QListWidget {{ background-color: {list_bg}; border: 1px solid {list_border}; border-radius: 6px; }} QListWidget::item {{ padding: 6px 8px; }}")
     
@@ -311,14 +311,14 @@ class UsvInfoPanel(QWidget):
         
         # USV ID
         dark = is_dark_theme()
-        id_fg = "#e0e0e0" if dark else "#2c3e50"
+        id_fg = "#ffffff" if dark else "#2c3e50"
         id_bg = "#3a3a3a" if dark else "#ecf0f1"
         self.id_label = self._create_value_label("--", large=True)
         self.id_label.setStyleSheet(f"""
             QLabel {{
                 color: {id_fg};
                 font-weight: bold;
-                font-size: 16px;
+                font-size: 10pt;
                 background-color: {id_bg};
                 padding: 5px;
                 border-radius: 3px;
@@ -394,8 +394,8 @@ class UsvInfoPanel(QWidget):
         except AttributeError:
             alignment = AlignLeft | AlignVCenter
         self.ready_summary_label.setAlignment(alignment)  # type: ignore[arg-type]
-        summary_color = "#aaaaaa" if is_dark_theme() else "#7f8c8d"
-        self.ready_summary_label.setStyleSheet(f"color: {summary_color}; font-size: 16px;")
+        summary_color = "#d0d7de" if is_dark_theme() else "#7f8c8d"
+        self.ready_summary_label.setStyleSheet(f"color: {summary_color}; font-size: 10pt;")
         layout.addWidget(self.ready_summary_label)
 
         # 传感器状态列表
@@ -477,7 +477,7 @@ class UsvInfoPanel(QWidget):
                 text-align: center;
                 height: 20px;
                 font-weight: bold;
-                font-size: 16px;
+                font-size: 10pt;
             }
             QProgressBar::chunk {
                 border-radius: 3px;
@@ -567,12 +567,12 @@ class UsvInfoPanel(QWidget):
             alignment = AlignRight | AlignVCenter
         label.setAlignment(alignment)  # type: ignore[arg-type]
         dark = is_dark_theme()
-        key_color = "#b0b0b0" if dark else "#7f8c8d"
+        key_color = "#d0d7de" if dark else "#7f8c8d"
         label.setStyleSheet(f"""
             QLabel {{
                 color: {key_color};
                 font-weight: bold;
-                font-size: 16px;
+                font-size: 10pt;
                 min-width: 40px;
             }}
         """)
@@ -588,13 +588,13 @@ class UsvInfoPanel(QWidget):
             alignment = AlignLeft | AlignVCenter
         label.setAlignment(alignment)  # type: ignore[arg-type]
         dark = is_dark_theme()
-        val_color = "#e0e0e0" if dark else "#34495e"
+        val_color = "#ffffff" if dark else "#34495e"
         if large:
-            large_color = "#e0e0e0" if dark else "#2c3e50"
+            large_color = "#ffffff" if dark else "#2c3e50"
             label.setStyleSheet(f"""
                 QLabel {{
                     color: {large_color};
-                    font-size: 16px;
+                    font-size: 10pt;
                     font-weight: bold;
                 }}
             """)
@@ -602,7 +602,7 @@ class UsvInfoPanel(QWidget):
             label.setStyleSheet(f"""
                 QLabel {{
                     color: {val_color};
-                    font-size: 16px;
+                    font-size: 10pt;
                     font-weight: 600;
                 }}
             """)
@@ -618,8 +618,8 @@ class UsvInfoPanel(QWidget):
             alignment = AlignLeft | AlignVCenter
         label.setAlignment(alignment)  # type: ignore[arg-type]
         dark = is_dark_theme()
-        section_color = "#e0e0e0" if dark else "#2c3e50"
-        label.setStyleSheet(f"color: {section_color}; font-size: 16px; font-weight: bold; margin-top: 4px;")
+        section_color = "#ffffff" if dark else "#2c3e50"
+        label.setStyleSheet(f"color: {section_color}; font-size: 10pt; font-weight: bold; margin-top: 4px;")
         self._section_labels.append(label)
         return label
 
@@ -673,7 +673,7 @@ class UsvInfoPanel(QWidget):
                 background-color: {background};
                 color: {text_color};
                 font-weight: bold;
-                font-size: 16px;
+                font-size: 10pt;
                 border: none;
                 border-radius: 6px;
                 padding: 10px 14px;
@@ -712,6 +712,7 @@ class UsvInfoPanel(QWidget):
                 'bionic_airship': ' [飞艇]',
                 'bionic_dolphin': ' [海豚]',
                 'flying_sphere': ' [飞行球]',
+                'vector_sphere': ' [双矢量球]',
                 'usv': ' [无人船]',
                 'usv_diff': ' [差速无人船]',
                 'usv_boat': ' [差速无人船]',
@@ -1053,7 +1054,7 @@ class UsvInfoPanel(QWidget):
                 text-align: center;
                 height: 25px;
                 font-weight: bold;
-                font-size: 16px;
+                font-size: 10pt;
             }}
             QProgressBar::chunk {{
                 background-color: {color};
@@ -1098,7 +1099,7 @@ class UsvInfoPanel(QWidget):
                 QLabel {{
                     color: {color};
                     font-weight: bold;
-                    font-size: 16px;
+                    font-size: 10pt;
                 }}
             """)
         except (ValueError, TypeError):
@@ -1120,15 +1121,15 @@ class UsvInfoPanel(QWidget):
                     font-weight: bold;
                     padding: 3px 8px;
                     border-radius: 3px;
-                    font-size: 16px;
+                    font-size: 10pt;
                 }}
             """)
         except (ValueError, TypeError):
-            val_color = "#e0e0e0" if is_dark_theme() else "#34495e"
+            val_color = "#ffffff" if is_dark_theme() else "#34495e"
             self.satellite_label.setStyleSheet(f"""
                 QLabel {{
                     color: {val_color};
-                    font-size: 16px;
+                    font-size: 10pt;
                     font-weight: 600;
                 }}
             """)

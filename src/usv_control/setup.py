@@ -39,6 +39,7 @@ including path planning, obstacle avoidance, and autonomous navigation functiona
             'coord_transform_node = usv_control.coord_transform_node:main',
             'formation_follower_node = usv_control.formation_follower_node:main',
             'policy_inference_node = usv_control.rl_policy.policy_inference_node:main',
+            'log_collector = usv_control.log_collector:main',
         ],
     },
     classifiers=[

@@ -430,7 +430,23 @@ class ClusterController:
                 
                 if can_proceed:
                     self.node.get_logger().info(f"USV {usv_id} 完成步骤 {current_step}，进入下一步")
-                    self._usv_step_progress[usv_id] += 1
+                    next_step = current_step + 1
+                    self._usv_step_progress[usv_id] = next_step
+                    if next_step <= max_mission_step:
+                        next_target_data = self._get_target_data(usv_id, next_step)
+                        if next_target_data:
+                            next_state = AckState(step=next_step)
+                            self._ack_states[usv_id] = next_state
+                            completed_set = self._lookahead_completed.get(usv_id)
+                            if completed_set and next_step in completed_set:
+                                next_state.acked = True
+                                next_state.ack_time = self._now()
+                                completed_set.discard(next_step)
+                                self.node.get_logger().info(
+                                    f"⏩ Step {next_step} for {usv_id} 已通过 lookahead 完成，自动确认"
+                                )
+                            else:
+                                self._execute_usv_step(usv_id, next_target_data, next_state)
                 else:
                     pass 
             else:
@@ -492,18 +508,36 @@ class ClusterController:
                     # 幽灵重试重发同一 goal → 旋转机动被整段重启 (usv_02 终点
                     # 转了 2x3 圈)。目标已通过 lookahead 送达机上队列，视为已接收。
                     state.received = True
-                    # 更新 GS 缓存到当前步骤，使反馈匹配能跟踪到 lookahead 步骤
+                    # 更新 GS 缓存到当前步骤，使反馈匹配与态势符号/到达半径圆能跟踪到 lookahead 步骤
                     la_goal_id = self.node._compute_goal_id(usv_id, state.step)
                     p_g = self._area_to_global(pos)
                     p_l = self._global_to_usv_local(usv_id, p_g)
+                    eff_xy_thr, eff_z_thr = self.node.get_effective_arrival_thresholds(usv_id)
+                    eff_z_val = float(p_l.get('z', 0.0))
+                    if self.node.is_3d_vehicle(usv_id) and abs(eff_z_val) < 1e-3:
+                        def_alt = self.node._usv_default_altitude.get(usv_id, None)
+                        if def_alt is not None and float(def_alt) > 0.0:
+                            eff_z_val = float(def_alt)
                     self.node._usv_nav_target_cache[usv_id] = {
                         'goal_id': la_goal_id,
                         'x': float(p_l.get('x', 0.0)),
                         'y': float(p_l.get('y', 0.0)),
-                        'z': float(p_l.get('z', 0.0)),
+                        'z': eff_z_val,
+                        'yaw': float(target_data.get('yaw', 0.0) or 0.0),
+                        'use_yaw': bool(target_data.get('use_yaw', False)),
+                        'maneuver_type': int(target_data.get('maneuver_type', 0) or 0),
+                        'maneuver_param': float(target_data.get('maneuver_param', 0.0) or 0.0),
+                        'maneuver_trigger_progress': float(target_data.get('maneuver_trigger_progress', -1.0)),
+                        'maneuver_trigger_after_m': float(target_data.get('maneuver_trigger_after_m', 0.0) or 0.0),
+                        'nav_mode': int(target_data.get('nav_mode', 0) or 0),
+                        'sync_timeout': float(target_data.get('sync_timeout', 0.0) or 0.0),
+                        'arrival_quality_threshold': float(target_data.get('arrival_quality_threshold', 0.0) or 0.0),
+                        'reach_xy_threshold': float(eff_xy_thr),
+                        'reach_z_threshold': float(eff_z_thr),
                         'step': state.step,
                         'timestamp': self._now(),
                         'paused': False,
+                        'reached': False,
                     }
                     self.node.ros_signal.nav_status_update.emit(usv_id, "执行中")
                     
@@ -532,6 +566,8 @@ class ClusterController:
                 use_yaw = target_data.get('use_yaw', False)
                 maneuver_type = target_data.get('maneuver_type', 0)
                 maneuver_param = target_data.get('maneuver_param', 0.0)
+                maneuver_trigger_progress = float(target_data.get('maneuver_trigger_progress', -1.0))
+                maneuver_trigger_after_m = float(target_data.get('maneuver_trigger_after_m', 0.0) or 0.0)
                 
                 # 获取导航模式参数
                 nav_mode = target_data.get('nav_mode', 0)
@@ -561,7 +597,9 @@ class ClusterController:
                     nav_mode=nav_mode,
                     sync_timeout=sync_timeout,
                     arrival_quality_threshold=arrival_quality,
-                    task_name=target_data.get('task_name', '')
+                    task_name=target_data.get('task_name', ''),
+                    maneuver_trigger_progress=maneuver_trigger_progress,
+                    maneuver_trigger_after_m=maneuver_trigger_after_m,
                 )
                 
                 # ========== 航点预发送 (Lookahead) ==========
@@ -641,6 +679,8 @@ class ClusterController:
             use_yaw = target_data.get('use_yaw', False)
             maneuver_type = target_data.get('maneuver_type', 0)
             maneuver_param = target_data.get('maneuver_param', 0.0)
+            maneuver_trigger_progress = float(target_data.get('maneuver_trigger_progress', -1.0))
+            maneuver_trigger_after_m = float(target_data.get('maneuver_trigger_after_m', 0.0) or 0.0)
             nav_mode = target_data.get('nav_mode', 0)
             sync_timeout = target_data.get('sync_timeout', 10.0)
             arrival_quality = target_data.get('arrival_quality_threshold', 0.8)
@@ -663,7 +703,9 @@ class ClusterController:
                 sync_timeout=sync_timeout,
                 arrival_quality_threshold=arrival_quality,
                 is_lookahead=True,  # 预发送标记，不更新目标缓存
-                task_name=target_data.get('task_name', '')
+                task_name=target_data.get('task_name', ''),
+                maneuver_trigger_progress=maneuver_trigger_progress,
+                maneuver_trigger_after_m=maneuver_trigger_after_m,
             )
             
             # 记录已预发送
@@ -1285,8 +1327,12 @@ class ClusterController:
             if not state.acked:
                 state.acked = True
                 state.ack_time = self._now()
-                # self.node.get_logger().info(f"✅ {usv_id} 标记为已确认 (step={state.step})")
                 self._emit_current_progress()
+                # 到达确认后立即触发一次步骤推进与下一目标下发，彻底消除等待下一轮定时器的停顿与悬停倒拉
+                try:
+                    self.publish_cluster_targets_callback()
+                except Exception as exc:
+                    self.node.get_logger().warning(f"⚠️ 到达后即时推进下一步异常: {exc}")
         else:
             # 失败情况下保持未确认状态
             # 如果重试次数已耗尽，_check_and_proceed_on_ack_rate 会将其视为已处理并推进

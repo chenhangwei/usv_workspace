@@ -24,7 +24,7 @@ from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
 from matplotlib.markers import MarkerStyle
 from matplotlib.path import Path as MplPath
-from math import cos, sin, pi, atan2, sqrt, radians, degrees, tan
+from math import cos, sin, pi, atan2, sqrt, hypot, radians, degrees, tan
 import matplotlib.pyplot as plt
 import matplotlib.patches as patches
 from matplotlib.patches import Polygon as MplPolygon
@@ -36,6 +36,535 @@ import datetime
 # Configure matplotlib font
 plt.rcParams['font.sans-serif'] = ['DejaVu Sans', 'SimHei', 'Arial Unicode MS', 'WenQuanYi Micro Hei']
 plt.rcParams['axes.unicode_minus'] = False
+
+
+# =====================================================================
+# 跨平台纯几何矢量符号引擎 (Qt QPainter + Matplotlib MplPath)
+# 彻底摆脱 WSLg / Linux 无彩色 Emoji 字体导致的方框乱码问题
+# =====================================================================
+AIRFRAME_REACH_FALLBACK = {
+    'bionic_airship': 8.0,
+    'airship': 8.0,
+    'bionic_dolphin': 2.8,
+    'dolphin': 2.8,
+    'flying_sphere': 1.5,
+    'vector_sphere': 1.5,
+    'sphere': 1.5,
+    'uav': 1.5,
+    'usv_diff': 0.8,
+    'usv_boat': 0.8,
+    'usv': 0.8,
+}
+
+
+def resolve_usv_reach_xy_m(usv: dict, nav_target: dict = None) -> float:
+    """读取载具当前生效的水平目标到达判定半径 (m)，用于绘制态势图到达阈值圈。"""
+    if isinstance(nav_target, dict):
+        try:
+            nt_r = float(nav_target.get('reach_xy_threshold') or 0.0)
+            if nt_r > 0.05:
+                return nt_r
+        except Exception:
+            pass
+    for key in ('reach_xy_threshold', 'nav_arrival_threshold'):
+        try:
+            v = float(usv.get(key) or 0.0)
+            if v > 0.05:
+                return v
+        except Exception:
+            pass
+    vt = str(usv.get('vehicle_type', '') or '').strip().lower()
+    if vt in AIRFRAME_REACH_FALLBACK:
+        return float(AIRFRAME_REACH_FALLBACK[vt])
+    pm = str(usv.get('platform_mode', '') or '').strip().lower()
+    return 0.8 if pm == '2d' else 1.5
+
+
+def extract_usv_function_badges(usv: dict, is_leader: bool = False, is_follower: bool = False, blink_on: bool = True) -> list:
+    """从 USV 实时状态字典提取全部需要显示在图形上的功能矢量徽章列表。
+
+    返回列表元素格式: `{'kind': str, 'color': '#RRGGBB', 'bg': '#RRGGBB', 'tip': str, 'pulse': bool}`
+    第 0 个徽章恒为解锁/加锁/保护锁止小锁符号！
+    """
+    badges = []
+
+    # 1. 核心武装锁状态 (小锁符号: 开锁/闭锁/保护盾锁/同步中)
+    prot_locked = bool(usv.get('protection_locked', False))
+    armed = bool(usv.get('armed', False))
+    arm_pend = usv.get('arm_cmd_pending')
+
+    if prot_locked:
+        badges.append({
+            'kind': 'lock_shield',
+            'color': '#FF6D00',
+            'bg': '#2C1408',
+            'tip': '降落电机保护锁止 (需手动解锁)',
+            'pulse': not blink_on,
+        })
+    elif arm_pend == 'arm' and not armed:
+        badges.append({
+            'kind': 'lock_open',
+            'color': '#00E5FF' if blink_on else '#80DEEA',
+            'bg': '#0A2836',
+            'tip': '正在解锁 (Arming...)',
+            'pulse': True,
+        })
+    elif arm_pend == 'disarm' and armed:
+        badges.append({
+            'kind': 'lock_closed',
+            'color': '#FFB300' if blink_on else '#FFE082',
+            'bg': '#2E2106',
+            'tip': '正在加锁 (Disarming...)',
+            'pulse': True,
+        })
+    elif armed:
+        badges.append({
+            'kind': 'lock_open',
+            'color': '#00E676',
+            'bg': '#0B2E1B',
+            'tip': '已解锁 (Armed)',
+            'pulse': False,
+        })
+    else:
+        badges.append({
+            'kind': 'lock_closed',
+            'color': '#FF5252',
+            'bg': '#2E1014',
+            'tip': '已加锁 (Disarmed)',
+            'pulse': False,
+        })
+
+    # 2. 飞控模式符号 (OFFBOARD / HOLD / STABILIZED / POSCTL / RTL)
+    mode_raw = str(usv.get('mode', '') or '').strip().upper()
+    nav_state = int(usv.get('nav_state', -1) if usv.get('nav_state') is not None else -1)
+    if nav_state == 14 or 'OFFBOARD' in mode_raw or 'GUIDED' in mode_raw:
+        badges.append({'kind': 'mode_offboard', 'color': '#00E5FF', 'bg': '#092834', 'tip': 'OFFBOARD 自主制导', 'pulse': False})
+    elif 'HOLD' in mode_raw or 'LOITER' in mode_raw or nav_state == 4:
+        badges.append({'kind': 'mode_hold', 'color': '#FFB300', 'bg': '#2E2208', 'tip': 'HOLD 定点驻留', 'pulse': False})
+    elif 'RTL' in mode_raw or 'RETURN' in mode_raw or nav_state == 5:
+        badges.append({'kind': 'mode_rtl', 'color': '#FF9100', 'bg': '#2E1A08', 'tip': 'RTL 自动返航', 'pulse': False})
+    elif 'POSCTL' in mode_raw or 'POSITION' in mode_raw or nav_state == 2:
+        badges.append({'kind': 'mode_posctl', 'color': '#64B5F6', 'bg': '#0F2338', 'tip': 'POSCTL 位置控制', 'pulse': False})
+    elif 'STAB' in mode_raw or 'MANUAL' in mode_raw or nav_state in (0, 1, 15):
+        badges.append({'kind': 'mode_stabilized', 'color': '#B388FF', 'bg': '#1F1433', 'tip': 'STABILIZED 增稳模式', 'pulse': False})
+
+    # 3. 3D 垂直起飞 / 降落 / 起飞就绪 / 海豚实时翻滚符号
+    vt = str(usv.get('vehicle_type', '') or '').strip().lower()
+    pm = str(usv.get('platform_mode', '') or '').strip().lower()
+    is_3d = (pm == '3d') or vt in ('bionic_airship', 'airship', 'bionic_dolphin', 'dolphin', 'flying_sphere', 'vector_sphere', 'sphere', 'uav')
+    fa = str(usv.get('flight_action') or 'idle').strip().lower()
+    is_barrel_rolling = bool(usv.get('barrel_rolling', False))
+    barrel_roll_dir = int(usv.get('barrel_roll_dir', 0) or 0)
+    if fa == 'takeoff':
+        badges.append({'kind': 'flight_takeoff', 'color': '#00E676', 'bg': '#0A2E1A', 'tip': '正在垂直起飞', 'pulse': not blink_on})
+    elif fa == 'land':
+        badges.append({'kind': 'flight_land', 'color': '#FF9100', 'bg': '#2E1B08', 'tip': '正在垂直降落', 'pulse': not blink_on})
+    elif is_3d and armed and bool(usv.get('takeoff_ready', False)):
+        badges.append({'kind': 'flight_ready', 'color': '#1DE9B6', 'bg': '#092B24', 'tip': '3D 起飞高度已到位', 'pulse': False})
+
+    if is_barrel_rolling:
+        roll_col = '#00E5FF' if barrel_roll_dir >= 0 else '#FF4081'
+        roll_bg = '#062B38' if barrel_roll_dir >= 0 else '#320B1D'
+        roll_dir_txt = '+360° 右滚' if barrel_roll_dir >= 0 else '-360° 左滚'
+        badges.append({
+            'kind': 'flight_barrel_roll',
+            'color': roll_col,
+            'bg': roll_bg,
+            'tip': f'海豚正在执行横滚一周 ({roll_dir_txt})',
+            'pulse': not blink_on,
+            'roll_dir': barrel_roll_dir,
+        })
+
+    # 4. 编队领队 / 跟随者 / 离群独立符号
+    if is_leader:
+        badges.append({'kind': 'role_leader', 'color': '#FFD700', 'bg': '#2E2606', 'tip': '编队领队 (Leader)', 'pulse': False})
+    elif is_follower:
+        badges.append({'kind': 'role_follower', 'color': '#40C4FF', 'bg': '#0B2434', 'tip': '编队跟随 (Follower)', 'pulse': False})
+    elif bool(usv.get('excluded_from_cluster', False)):
+        badges.append({'kind': 'role_departed', 'color': '#FF8A65', 'bg': '#2E1812', 'tip': '离群独立控制', 'pulse': False})
+
+    # 5. 任务机动 / 临时让位 / 暂停 / 随机巡航符号
+    nav_target = usv.get('nav_target_cache')
+    cc_state = str(usv.get('cluster_task_state') or 'idle').lower()
+    if bool(usv.get('yielding_active', False)) or (isinstance(nav_target, dict) and bool(nav_target.get('is_yield_task', False))):
+        badges.append({'kind': 'task_yield', 'color': '#FFCA28', 'bg': '#2E2206', 'tip': '目标点占用临时让位中', 'pulse': not blink_on})
+    elif cc_state == 'paused' or (isinstance(nav_target, dict) and bool(nav_target.get('paused', False))):
+        badges.append({'kind': 'task_paused', 'color': '#FFD54F', 'bg': '#2E250A', 'tip': '任务已暂停', 'pulse': False})
+    elif isinstance(nav_target, dict):
+        m_type_cur = int(nav_target.get('maneuver_type', 0) or 0)
+        if m_type_cur == 1:
+            badges.append({'kind': 'task_orbit', 'color': '#FFAB40', 'bg': '#2E1D08', 'tip': '盘旋绕圈机动', 'pulse': False})
+        elif m_type_cur == 2 and not is_barrel_rolling:
+            badges.append({'kind': 'task_orbit', 'color': '#40C4FF', 'bg': '#0A2536', 'tip': '航段预设横滚机动 (待触发/已完成)', 'pulse': False})
+        if int(nav_target.get('nav_mode', 0) or 0) == 1:
+            badges.append({'kind': 'task_sync', 'color': '#FFD740', 'bg': '#2B2408', 'tip': '同步等待航点', 'pulse': False})
+    if bool(usv.get('random_run_active', False)):
+        badges.append({'kind': 'task_random', 'color': '#EA80FC', 'bg': '#281130', 'tip': '围栏随机巡航中', 'pulse': False})
+
+    # 6. 外设激活符号: LED 灯光 / 传染模式 / 声音扬声器 / 颈部摆动
+    led_st = usv.get('led_status')
+    if isinstance(led_st, dict):
+        led_mode = str(led_st.get('mode') or '').lower()
+        rgb = led_st.get('color') or [0, 0, 0]
+        if led_mode not in ('led_off', 'off', 'none', 'disabled') and len(rgb) >= 3 and sum(rgb[:3]) > 20:
+            led_hex = '#{:02x}{:02x}{:02x}'.format(
+                max(60, min(255, int(rgb[0]))),
+                max(60, min(255, int(rgb[1]))),
+                max(60, min(255, int(rgb[2]))),
+            )
+            is_inf = bool(usv.get('led_infected', False) or usv.get('led_infection_enabled', False))
+            badges.append({
+                'kind': 'periph_led_infect' if is_inf else 'periph_led',
+                'color': led_hex,
+                'bg': '#1A1F28',
+                'tip': f"LED 灯光 ({led_mode})" + (" + 传染模式" if is_inf else ""),
+                'pulse': False,
+            })
+
+    if bool(usv.get('sound_active', False)):
+        badges.append({'kind': 'periph_sound', 'color': '#69F0AE', 'bg': '#0C2B1D', 'tip': '声音播报开启', 'pulse': False})
+    if bool(usv.get('neck_active', False)):
+        badges.append({'kind': 'periph_neck', 'color': '#FF80AB', 'bg': '#2E1220', 'tip': '颈部摆动开启', 'pulse': False})
+
+    # 7. 异常告警符号 (Failsafe / 低电量 / 飞控断连)
+    failsafe = bool(usv.get('failsafe', False))
+    fc_conn = bool(usv.get('fc_connected', True))
+    batt_pct = float(usv.get('battery_percentage', 100.0) or 0.0)
+    if failsafe or not fc_conn:
+        badges.append({'kind': 'alert_warn', 'color': '#FF1744', 'bg': '#330812', 'tip': '飞控告警 / 失控保护', 'pulse': not blink_on})
+    elif 0.0 < batt_pct < 20.0:
+        badges.append({'kind': 'alert_battery', 'color': '#FF5252', 'bg': '#2E1010', 'tip': f'低电量告警 ({batt_pct:.0f}%)', 'pulse': not blink_on})
+
+    return badges
+
+
+def draw_qt_vector_badge(painter: QPainter, cx: float, cy: float, r: float, kind: str, fg_hex: str, bg_hex: str, pulse: bool = False):
+    """使用纯 QPainter 几何图元绘制高对比度矢量功能符号徽章（零字体依赖）。"""
+    painter.save()
+    fg = QColor(fg_hex)
+    bg = QColor(bg_hex)
+    bg.setAlpha(225 if not pulse else 165)
+    if pulse:
+        fg = fg.lighter(120)
+
+    # 外圆底托
+    painter.setPen(QPen(fg, 1.3))
+    painter.setBrush(QBrush(bg))
+    painter.drawEllipse(QPointF(cx, cy), r, r)
+
+    pen_main = QPen(fg, max(1.3, r * 0.19), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+    painter.setPen(pen_main)
+    painter.setBrush(Qt.NoBrush)
+
+    if kind in ('lock_open', 'lock_closed', 'lock_shield'):
+        # 锁体矩形
+        bw, bh = r * 0.92, r * 0.72
+        bx, by = cx - bw * 0.5, cy - bh * 0.12
+        body_fill = QColor(fg)
+        body_fill.setAlpha(65)
+        painter.setBrush(QBrush(body_fill))
+        painter.drawRoundedRect(QRectF(bx, by, bw, bh), 1.6, 1.6)
+        # 锁孔圆点
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QBrush(fg))
+        painter.drawEllipse(QPointF(cx, by + bh * 0.52), max(1.1, r * 0.13), max(1.1, r * 0.13))
+        # 锁梁 U 型弧
+        painter.setPen(pen_main)
+        painter.setBrush(Qt.NoBrush)
+        sh_w, sh_h = bw * 0.62, r * 0.68
+        if kind == 'lock_open':
+            # 开锁：锁梁向上抬起且右侧断开旋转
+            sh_rect = QRectF(cx - sh_w * 0.68, by - sh_h * 0.98, sh_w, sh_h)
+            painter.drawArc(sh_rect, 25 * 16, 155 * 16)
+            painter.drawLine(QPointF(sh_rect.left(), by - sh_h * 0.48), QPointF(sh_rect.left(), by))
+        else:
+            # 闭锁 / 保护盾锁：完整闭合锁梁
+            sh_rect = QRectF(cx - sh_w * 0.5, by - sh_h * 0.78, sh_w, sh_h)
+            painter.drawArc(sh_rect, 0, 180 * 16)
+            painter.drawLine(QPointF(sh_rect.left(), by - sh_h * 0.38), QPointF(sh_rect.left(), by))
+            painter.drawLine(QPointF(sh_rect.right(), by - sh_h * 0.38), QPointF(sh_rect.right(), by))
+            if kind == 'lock_shield':
+                # 外层橙红保护外环
+                sh_pen = QPen(fg, 1.1, Qt.DashLine)
+                painter.setPen(sh_pen)
+                painter.drawEllipse(QPointF(cx, cy), r + 2.2, r + 2.2)
+
+    elif kind == 'mode_offboard':
+        # 自主制导飞镖箭头 (右上指向)
+        poly = QPolygonF([
+            QPointF(cx + r * 0.52, cy - r * 0.52),
+            QPointF(cx - r * 0.52, cy - r * 0.08),
+            QPointF(cx - r * 0.12, cy + r * 0.12),
+            QPointF(cx + r * 0.08, cy + r * 0.52),
+        ])
+        fill_c = QColor(fg)
+        fill_c.setAlpha(185)
+        painter.setBrush(QBrush(fill_c))
+        painter.drawPolygon(poly)
+
+    elif kind == 'mode_hold':
+        # 驻留双竖杠 ||
+        dx, hh = r * 0.24, r * 0.44
+        painter.drawLine(QPointF(cx - dx, cy - hh), QPointF(cx - dx, cy + hh))
+        painter.drawLine(QPointF(cx + dx, cy - hh), QPointF(cx + dx, cy + hh))
+
+    elif kind == 'mode_stabilized':
+        # 增稳水平机翼 + 中心圆
+        painter.drawLine(QPointF(cx - r * 0.58, cy), QPointF(cx + r * 0.58, cy))
+        painter.drawEllipse(QPointF(cx, cy), r * 0.22, r * 0.22)
+
+    elif kind == 'mode_posctl':
+        # 十字准星
+        painter.drawEllipse(QPointF(cx, cy), r * 0.38, r * 0.38)
+        painter.drawLine(QPointF(cx - r * 0.60, cy), QPointF(cx + r * 0.60, cy))
+        painter.drawLine(QPointF(cx, cy - r * 0.60), QPointF(cx, cy + r * 0.60))
+
+    elif kind == 'mode_rtl':
+        # 返航小房子屋顶 + 底座
+        roof = QPolygonF([
+            QPointF(cx - r * 0.52, cy + r * 0.02),
+            QPointF(cx, cy - r * 0.52),
+            QPointF(cx + r * 0.52, cy + r * 0.02),
+        ])
+        painter.drawPolyline(roof)
+        painter.drawRect(QRectF(cx - r * 0.34, cy + r * 0.02, r * 0.68, r * 0.46))
+
+    elif kind == 'flight_takeoff':
+        # 垂直起飞：上箭头 + 起飞横线
+        painter.drawLine(QPointF(cx, cy + r * 0.36), QPointF(cx, cy - r * 0.46))
+        painter.drawLine(QPointF(cx, cy - r * 0.46), QPointF(cx - r * 0.32, cy - r * 0.12))
+        painter.drawLine(QPointF(cx, cy - r * 0.46), QPointF(cx + r * 0.32, cy - r * 0.12))
+        painter.drawLine(QPointF(cx - r * 0.42, cy + r * 0.52), QPointF(cx + r * 0.42, cy + r * 0.52))
+
+    elif kind == 'flight_land':
+        # 垂直降落：下箭头 + 着陆甲板线
+        painter.drawLine(QPointF(cx, cy - r * 0.46), QPointF(cx, cy + r * 0.32))
+        painter.drawLine(QPointF(cx, cy + r * 0.32), QPointF(cx - r * 0.32, cy - r * 0.02))
+        painter.drawLine(QPointF(cx, cy + r * 0.32), QPointF(cx + r * 0.32, cy - r * 0.02))
+        painter.drawLine(QPointF(cx - r * 0.46, cy + r * 0.50), QPointF(cx + r * 0.46, cy + r * 0.50))
+
+    elif kind == 'flight_ready':
+        # 3D 高度到位对勾 ✔
+        painter.drawLine(QPointF(cx - r * 0.42, cy + r * 0.04), QPointF(cx - r * 0.10, cy + r * 0.38))
+        painter.drawLine(QPointF(cx - r * 0.10, cy + r * 0.38), QPointF(cx + r * 0.46, cy - r * 0.34))
+
+    elif kind == 'flight_barrel_roll':
+        # 海豚正在 360° 翻滚：双旋回圆弧箭头 + 轴心点 + 外发光脉冲环
+        arc_r = r * 0.50
+        rect = QRectF(cx - arc_r, cy - arc_r, arc_r * 2.0, arc_r * 2.0)
+        painter.drawArc(rect, 20 * 16, 135 * 16)
+        painter.drawArc(rect, 200 * 16, 135 * 16)
+        # 上左与下右双箭头尖端
+        painter.drawLine(QPointF(cx - arc_r * 0.88, cy - arc_r * 0.38), QPointF(cx - arc_r * 0.42, cy - arc_r * 0.62))
+        painter.drawLine(QPointF(cx - arc_r * 0.88, cy - arc_r * 0.38), QPointF(cx - arc_r * 0.86, cy + arc_r * 0.08))
+        painter.drawLine(QPointF(cx + arc_r * 0.88, cy + arc_r * 0.38), QPointF(cx + arc_r * 0.42, cy + arc_r * 0.62))
+        painter.drawLine(QPointF(cx + arc_r * 0.88, cy + arc_r * 0.38), QPointF(cx + arc_r * 0.86, cy - arc_r * 0.08))
+        painter.setBrush(QBrush(fg))
+        painter.drawEllipse(QPointF(cx, cy), r * 0.16, r * 0.16)
+        if pulse:
+            painter.setBrush(Qt.NoBrush)
+            painter.setPen(QPen(fg.lighter(135), 1.2, Qt.DotLine))
+            painter.drawEllipse(QPointF(cx, cy), r + 2.2, r + 2.2)
+
+    elif kind == 'task_yield':
+        # 目标点占用临时让位：双向侧移折线箭头 <->
+        painter.drawLine(QPointF(cx - r * 0.52, cy), QPointF(cx + r * 0.52, cy))
+        painter.drawLine(QPointF(cx - r * 0.52, cy), QPointF(cx - r * 0.22, cy - r * 0.28))
+        painter.drawLine(QPointF(cx - r * 0.52, cy), QPointF(cx - r * 0.22, cy + r * 0.28))
+        painter.drawLine(QPointF(cx + r * 0.52, cy), QPointF(cx + r * 0.22, cy - r * 0.28))
+        painter.drawLine(QPointF(cx + r * 0.52, cy), QPointF(cx + r * 0.22, cy + r * 0.28))
+
+    elif kind == 'role_leader':
+        # 编队领队皇冠
+        crown = QPolygonF([
+            QPointF(cx - r * 0.50, cy + r * 0.36),
+            QPointF(cx - r * 0.50, cy - r * 0.24),
+            QPointF(cx - r * 0.18, cy + r * 0.06),
+            QPointF(cx, cy - r * 0.42),
+            QPointF(cx + r * 0.18, cy + r * 0.06),
+            QPointF(cx + r * 0.50, cy - r * 0.24),
+            QPointF(cx + r * 0.50, cy + r * 0.36),
+        ])
+        fill_c = QColor(fg)
+        fill_c.setAlpha(155)
+        painter.setBrush(QBrush(fill_c))
+        painter.drawPolygon(crown)
+
+    elif kind == 'role_follower':
+        # 编队跟随双折角 >>
+        for ox in (-r * 0.22, r * 0.16):
+            painter.drawLine(QPointF(cx + ox - r * 0.16, cy - r * 0.34), QPointF(cx + ox + r * 0.16, cy))
+            painter.drawLine(QPointF(cx + ox + r * 0.16, cy), QPointF(cx + ox - r * 0.16, cy + r * 0.34))
+
+    elif kind == 'role_departed':
+        # 离群独立分支箭头
+        painter.drawLine(QPointF(cx - r * 0.42, cy + r * 0.36), QPointF(cx + r * 0.38, cy - r * 0.36))
+        painter.drawLine(QPointF(cx + r * 0.38, cy - r * 0.36), QPointF(cx + r * 0.02, cy - r * 0.36))
+        painter.drawLine(QPointF(cx + r * 0.38, cy - r * 0.36), QPointF(cx + r * 0.38, cy))
+
+    elif kind == 'task_paused':
+        # 任务暂停双竖条 + 外虚圈
+        dx, hh = r * 0.22, r * 0.40
+        painter.drawLine(QPointF(cx - dx, cy - hh), QPointF(cx - dx, cy + hh))
+        painter.drawLine(QPointF(cx + dx, cy - hh), QPointF(cx + dx, cy + hh))
+
+    elif kind == 'task_orbit':
+        # 绕圈盘旋圆弧箭头
+        arc_r = r * 0.46
+        painter.drawArc(QRectF(cx - arc_r, cy - arc_r, arc_r * 2, arc_r * 2), 35 * 16, 285 * 16)
+        painter.drawLine(QPointF(cx + arc_r * 0.85, cy - arc_r * 0.50), QPointF(cx + arc_r * 0.30, cy - arc_r * 0.55))
+
+    elif kind == 'task_sync':
+        # 同步等号 =
+        painter.drawLine(QPointF(cx - r * 0.40, cy - r * 0.20), QPointF(cx + r * 0.40, cy - r * 0.20))
+        painter.drawLine(QPointF(cx - r * 0.40, cy + r * 0.20), QPointF(cx + r * 0.40, cy + r * 0.20))
+
+    elif kind == 'task_random':
+        # 随机巡航折线
+        pts = QPolygonF([
+            QPointF(cx - r * 0.48, cy + r * 0.28),
+            QPointF(cx - r * 0.12, cy - r * 0.30),
+            QPointF(cx + r * 0.14, cy + r * 0.22),
+            QPointF(cx + r * 0.48, cy - r * 0.28),
+        ])
+        painter.drawPolyline(pts)
+
+    elif kind in ('periph_led', 'periph_led_infect'):
+        # 发光彩色灯珠 + 光芒
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QBrush(fg))
+        painter.drawEllipse(QPointF(cx, cy), r * 0.38, r * 0.38)
+        painter.setPen(QPen(fg, 1.1))
+        for ang in (0, 60, 120, 180, 240, 300):
+            ra = radians(ang)
+            painter.drawLine(
+                QPointF(cx + cos(ra) * r * 0.50, cy + sin(ra) * r * 0.50),
+                QPointF(cx + cos(ra) * r * 0.72, cy + sin(ra) * r * 0.72),
+            )
+        if kind == 'periph_led_infect':
+            painter.setBrush(Qt.NoBrush)
+            painter.setPen(QPen(fg.lighter(130), 1.0, Qt.DotLine))
+            painter.drawEllipse(QPointF(cx, cy), r + 2.0, r + 2.0)
+
+    elif kind == 'periph_sound':
+        # 扬声器喇叭 + 声波弧
+        spk = QPolygonF([
+            QPointF(cx - r * 0.52, cy - r * 0.18),
+            QPointF(cx - r * 0.28, cy - r * 0.18),
+            QPointF(cx + r * 0.04, cy - r * 0.44),
+            QPointF(cx + r * 0.04, cy + r * 0.44),
+            QPointF(cx - r * 0.28, cy + r * 0.18),
+            QPointF(cx - r * 0.52, cy + r * 0.18),
+        ])
+        fill_c = QColor(fg)
+        fill_c.setAlpha(170)
+        painter.setBrush(QBrush(fill_c))
+        painter.drawPolygon(spk)
+        painter.setBrush(Qt.NoBrush)
+        painter.drawArc(QRectF(cx - r * 0.12, cy - r * 0.36, r * 0.52, r * 0.72), -55 * 16, 110 * 16)
+
+    elif kind == 'periph_neck':
+        # 颈部左右摆动双向圆弧
+        painter.drawArc(QRectF(cx - r * 0.52, cy - r * 0.42, r * 1.04, r * 0.84), 25 * 16, 130 * 16)
+        painter.drawLine(QPointF(cx - r * 0.46, cy - r * 0.16), QPointF(cx - r * 0.22, cy - r * 0.24))
+        painter.drawLine(QPointF(cx + r * 0.46, cy - r * 0.16), QPointF(cx + r * 0.22, cy - r * 0.24))
+        painter.drawLine(QPointF(cx, cy + r * 0.44), QPointF(cx, cy - r * 0.12))
+
+    elif kind in ('alert_warn', 'alert_battery'):
+        # 告警三角感叹号
+        tri = QPolygonF([
+            QPointF(cx, cy - r * 0.52),
+            QPointF(cx + r * 0.50, cy + r * 0.42),
+            QPointF(cx - r * 0.50, cy + r * 0.42),
+        ])
+        painter.drawPolygon(tri)
+        painter.drawLine(QPointF(cx, cy - r * 0.18), QPointF(cx, cy + r * 0.14))
+        painter.drawPoint(QPointF(cx, cy + r * 0.30))
+
+    painter.restore()
+
+
+def _build_mpl_padlock_paths():
+    """构建 2D Matplotlib 专用纯几何矢量开锁/闭锁路径 (MplPath)，不依赖任何字体。"""
+    # 锁体矩形 + 锁梁圆弧采样点
+    def _make_lock(is_open: bool):
+        verts = []
+        codes = []
+        # 锁体 [-0.55, -0.75] -> [0.55, 0.10]
+        body = [(-0.55, -0.75), (0.55, -0.75), (0.55, 0.10), (-0.55, 0.10), (-0.55, -0.75)]
+        verts.extend(body)
+        codes.extend([MplPath.MOVETO] + [MplPath.LINETO] * 3 + [MplPath.CLOSEPOLY])
+        # 锁梁外弧 + 内弧形成空心粗梁
+        angles = np.linspace(0.0 if not is_open else 0.42, pi, 10)
+        cx_s = -0.18 if is_open else 0.0
+        cy_s = 0.26 if is_open else 0.10
+        r_out, r_in = 0.40, 0.23
+        outer = [(cx_s + r_out * cos(a), cy_s + r_out * sin(a)) for a in angles]
+        inner = [(cx_s + r_in * cos(a), cy_s + r_in * sin(a)) for a in reversed(angles)]
+        # 左腿直连锁体顶部
+        sh_poly = [(-0.40 + cx_s, 0.10)] + outer + inner + [(-0.23 + cx_s, 0.10), (-0.40 + cx_s, 0.10)]
+        verts.extend(sh_poly)
+        codes.extend([MplPath.MOVETO] + [MplPath.LINETO] * (len(sh_poly) - 2) + [MplPath.CLOSEPOLY])
+        return MplPath(verts, codes)
+
+    return _make_lock(True), _make_lock(False)
+
+
+def _build_mpl_barrel_roll_path():
+    """构建 2D Matplotlib 专用纯几何双旋回翻滚矢量路径 (MplPath)，零字体依赖。"""
+    verts = []
+    codes = []
+    for base_ang in (0.25, pi + 0.25):
+        angs = np.linspace(base_ang, base_ang + 2.25, 10)
+        r_arc = 0.78
+        pts = [(r_arc * cos(a), r_arc * sin(a)) for a in angs]
+        verts.append(pts[0])
+        codes.append(MplPath.MOVETO)
+        for p in pts[1:]:
+            verts.append(p)
+            codes.append(MplPath.LINETO)
+        end_a = angs[-1]
+        ex, ey = pts[-1]
+        tx, ty = -sin(end_a), cos(end_a)
+        nx, ny = -cos(end_a), -sin(end_a)
+        verts.extend([
+            (ex - 0.30 * tx + 0.22 * nx, ey - 0.30 * ty + 0.22 * ny),
+            (ex, ey),
+            (ex - 0.30 * tx - 0.22 * nx, ey - 0.30 * ty - 0.22 * ny),
+        ])
+        codes.extend([MplPath.LINETO, MplPath.MOVETO, MplPath.LINETO])
+    return MplPath(verts, codes)
+
+
+MPL_PADLOCK_OPEN_PATH, MPL_PADLOCK_CLOSED_PATH = _build_mpl_padlock_paths()
+MPL_BARREL_ROLL_PATH = _build_mpl_barrel_roll_path()
+
+
+MPL_BADGE_MARKERS = {
+    'mode_offboard': '>',
+    'mode_hold': 's',
+    'mode_stabilized': 'D',
+    'mode_posctl': 'P',
+    'mode_rtl': 'h',
+    'flight_takeoff': '^',
+    'flight_land': 'v',
+    'flight_ready': 'p',
+    'flight_barrel_roll': MPL_BARREL_ROLL_PATH,
+    'role_leader': '*',
+    'role_follower': 'd',
+    'role_departed': '<',
+    'task_yield': 'D',
+    'task_paused': 's',
+    'task_orbit': '8',
+    'task_sync': 'H',
+    'task_random': 'X',
+    'periph_led': 'o',
+    'periph_led_infect': 'o',
+    'periph_sound': 'D',
+    'periph_neck': '^',
+    'alert_warn': 'v',
+    'alert_battery': 'v',
+}
 
 
 class ThreeDTargetDialog(QDialog):
@@ -124,7 +653,7 @@ class ThreeDTargetDialog(QDialog):
 
         tip = QLabel("提示: 水面差速无人船 (2D) 将自动贴合 Z=0m 水面；飞艇/无人机/海豚支持任意三维高度/深度。")
         tip.setWordWrap(True)
-        tip.setStyleSheet("color: #7f8c8d; font-size: 12px;")
+        tip.setStyleSheet("color: #7f8c8d; font-size: 10pt;")
         layout.addWidget(tip)
 
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
@@ -350,15 +879,25 @@ class Usv3DCanvas(QWidget):
         painter.setBrush(QBrush(fill_color))
         painter.drawPolygon(poly)
 
-    def _transform_body(self, local_pts, pos_xyz, yaw_rad: float, pitch_rad: float = 0.0):
+    def _transform_body(self, local_pts, pos_xyz, yaw_rad: float, pitch_rad: float = 0.0, roll_rad: float = 0.0):
         cy, sy = cos(yaw_rad), sin(yaw_rad)
         cp, sp = cos(pitch_rad), sin(pitch_rad)
-        # Ry(-pitch) then Rz(yaw) in ENU
-        rot = np.array([
+        cr, sr = cos(roll_rad), sin(roll_rad)
+        # Rz(yaw) @ Ry(-pitch) @ Rx(roll) in ENU/FLU
+        rot_zy = np.array([
             [cy * cp, -sy, cy * sp],
             [sy * cp,  cy, sy * sp],
             [-sp,     0.0, cp],
         ], dtype=float)
+        if abs(roll_rad) > 1e-4:
+            rot_x = np.array([
+                [1.0, 0.0,  0.0],
+                [0.0,  cr,  -sr],
+                [0.0,  sr,   cr],
+            ], dtype=float)
+            rot = rot_zy @ rot_x
+        else:
+            rot = rot_zy
         arr = np.asarray(local_pts, dtype=float) @ rot.T + np.asarray(pos_xyz, dtype=float)
         return arr
 
@@ -369,6 +908,7 @@ class Usv3DCanvas(QWidget):
         z = float(pos.get('z', 0.0))
         yaw = float(usv.get('yaw', 0.0))
         pitch = float(usv.get('pitch', 0.0) or 0.0)
+        roll = float(usv.get('roll', 0.0) or 0.0)
         vt = str(usv.get('vehicle_type', '') or '').strip().lower()
         if not vt:
             pm = str(usv.get('platform_mode', '') or '').strip().lower()
@@ -424,8 +964,12 @@ class Usv3DCanvas(QWidget):
             self._draw_poly3d(painter, fin_v, c_side, edge_c, edge_w * 0.8, cam_basis)
 
         elif vt in ('bionic_dolphin', 'dolphin'):
-            # 仿生海豚：流线梭形 + 背鳍 + 水平尾鳍
+            # 仿生海豚：流线梭形 + 背鳍 + 水平尾鳍（支持实时 6DoF 横滚与翻滚一周轴向动态提示环）
             L, W, H = 1.15 * vis_scale, 0.28 * vis_scale, 0.24 * vis_scale
+            is_rolling_now = bool(usv.get('barrel_rolling', False))
+            roll_dir_now = int(usv.get('barrel_roll_dir', 0) or 0)
+            eff_edge_c = QColor("#00E5FF" if roll_dir_now >= 0 else "#FF4081") if is_rolling_now else edge_c
+            eff_edge_w = max(edge_w, 2.2) if is_rolling_now else edge_w
             deck = self._transform_body([
                 [0.55 * L, 0.0, 0.0],
                 [0.10 * L,  0.5 * W, 0.2 * H],
@@ -435,14 +979,47 @@ class Usv3DCanvas(QWidget):
                 [-0.62 * L, -0.58 * W, 0.0],
                 [-0.48 * L, -0.12 * W, 0.0],
                 [0.10 * L, -0.5 * W, 0.2 * H],
-            ], center_xyz, yaw, pitch)
-            self._draw_poly3d(painter, deck, c_top, edge_c, edge_w, cam_basis)
+            ], center_xyz, yaw, pitch, roll)
+            self._draw_poly3d(painter, deck, c_top, eff_edge_c, eff_edge_w, cam_basis)
             dorsal = self._transform_body([
                 [0.08 * L, 0.0, 0.18 * H], [-0.14 * L, 0.0, 0.95 * H], [-0.22 * L, 0.0, 0.12 * H]
-            ], center_xyz, yaw, pitch)
-            self._draw_poly3d(painter, dorsal, c_side, edge_c, edge_w * 0.85, cam_basis)
+            ], center_xyz, yaw, pitch, roll)
+            self._draw_poly3d(painter, dorsal, c_side, eff_edge_c, eff_edge_w * 0.85, cam_basis)
 
-        elif vt in ('flying_sphere', 'sphere', 'uav'):
+            if is_rolling_now:
+                # 在海豚躯干外围绘制绕 X 纵轴旋转的立体动态翻滚光环 + 方向箭头
+                ring_rad = 0.44 * vis_scale
+                phase = (time.time() * 4.5) * (1.0 if roll_dir_now >= 0 else -1.0)
+                ring_col = QColor("#00E5FF" if roll_dir_now >= 0 else "#FF4081")
+                ring_col.setAlpha(230)
+                painter.save()
+                painter.setPen(QPen(ring_col, 2.1, Qt.SolidLine))
+                painter.setBrush(Qt.NoBrush)
+                for base_arc in (0.0, pi):
+                    arc_angs = [phase + base_arc + k * (1.95 / 10.0) for k in range(11)]
+                    arc_local = [[0.04 * L, ring_rad * cos(a), ring_rad * sin(a)] for a in arc_angs]
+                    arc_world = self._transform_body(arc_local, center_xyz, yaw, pitch, 0.0)
+                    proj_pts = []
+                    for pw in arc_world:
+                        sp_pt = self.project_point(pw, cam_basis)
+                        if sp_pt is not None:
+                            proj_pts.append(QPointF(sp_pt[0], sp_pt[1]))
+                    if len(proj_pts) >= 3:
+                        painter.drawPolyline(QPolygonF(proj_pts))
+                        # 在圆弧旋转前进端绘制立体小箭头
+                        tip_idx = -1 if roll_dir_now >= 0 else 0
+                        prev_idx = -2 if roll_dir_now >= 0 else 1
+                        p_tip, p_prev = proj_pts[tip_idx], proj_pts[prev_idx]
+                        dx_p, dy_p = p_tip.x() - p_prev.x(), p_tip.y() - p_prev.y()
+                        plen = max(1e-3, (dx_p * dx_p + dy_p * dy_p) ** 0.5)
+                        ux_p, uy_p = dx_p / plen, dy_p / plen
+                        nx_p, ny_p = -uy_p, ux_p
+                        ah = 5.5
+                        painter.drawLine(p_tip, QPointF(p_tip.x() - ah * ux_p + 0.65 * ah * nx_p, p_tip.y() - ah * uy_p + 0.65 * ah * ny_p))
+                        painter.drawLine(p_tip, QPointF(p_tip.x() - ah * ux_p - 0.65 * ah * nx_p, p_tip.y() - ah * uy_p - 0.65 * ah * ny_p))
+                painter.restore()
+
+        elif vt in ('flying_sphere', 'vector_sphere', 'sphere', 'uav'):
             # 飞行球：立体球体 + 正交护环 + 航向指示锥
             p_c = self.project_point(center_xyz, cam_basis)
             if p_c:
@@ -660,6 +1237,33 @@ class Usv3DCanvas(QWidget):
                         painter.setFont(QFont("DejaVu Sans", 8, QFont.Bold))
                         painter.drawText(QPointF(sp[0] + 6, sp[1] - 4), f"{uid}")
 
+                    # 3D 视图同步标出机动触发圆环（ROTATE 在航点，ROLL 在航段实际触发点）
+                    pt_item = points[idx_pt] if idx_pt < len(points) else {}
+                    m_t3 = int(pt_item.get('maneuver_type', 0) or 0) if isinstance(pt_item, dict) else 0
+                    if m_t3 in (1, 2):
+                        if m_t3 == 2 and idx_pt > 0:
+                            p0 = coords3[idx_pt - 1]
+                            p1 = pt3
+                            seg_l3 = hypot(p1[0] - p0[0], p1[1] - p0[1])
+                            aft_m3 = float(pt_item.get('maneuver_trigger_after_m', 0.0) or 0.0)
+                            raw_pr3 = float(pt_item.get('maneuver_trigger_progress', -1.0))
+                            ratio3 = min(1.0, max(0.0, aft_m3 / seg_l3)) if (aft_m3 > 1e-3 and seg_l3 > 1e-3) else (
+                                min(1.0, max(0.0, raw_pr3)) if raw_pr3 >= 0.0 else 0.5
+                            )
+                            ring_pt3 = (
+                                p0[0] + ratio3 * (p1[0] - p0[0]),
+                                p0[1] + ratio3 * (p1[1] - p0[1]),
+                                p0[2] + ratio3 * (p1[2] - p0[2]),
+                            )
+                        else:
+                            ring_pt3 = pt3
+                        sp_ring = self.project_point(ring_pt3, cam_basis)
+                        if sp_ring:
+                            ring_col = QColor("#40C4FF") if m_t3 == 2 else QColor("#FFAB40")
+                            painter.setPen(QPen(ring_col, 2.0))
+                            painter.setBrush(Qt.NoBrush)
+                            painter.drawEllipse(QPointF(sp_ring[0], sp_ring[1]), 8.5, 8.5)
+
         # 5. 绘制实时尾迹、三维目标向量与按深度排序的异构载具
         default_colors = ['#3498db', '#e74c3c', '#2ecc71', '#f39c12', '#9b59b6', '#1abc9c', '#e67e22']
         render_queue = []
@@ -687,7 +1291,7 @@ class Usv3DCanvas(QWidget):
                         c1 = (p1[0], p1[1], p1[2] if len(p1) > 2 else 0.0)
                         self._draw_segment_3d(painter, c0, c1, cam_basis)
 
-            # 3D 导航目标与连线
+            # 3D 导航目标、自适应机架到达阈值圈与连线
             nav_target = usv.get('nav_target_cache')
             if getattr(self.host, 'show_nav_task', True) and isinstance(nav_target, dict):
                 tx, ty = nav_target.get('x'), nav_target.get('y')
@@ -695,11 +1299,18 @@ class Usv3DCanvas(QWidget):
                 if tx is not None and ty is not None:
                     tx, ty = float(tx), float(ty)
                     reached = bool(nav_target.get('reached', False))
+                    reach_r = resolve_usv_reach_xy_m(usv, nav_target)
                     t_col = QColor("#2ECC71" if reached else "#FF5252")
                     line_c = QColor(color_hex)
                     line_c.setAlpha(200)
                     painter.setPen(QPen(line_c, 1.5, Qt.DashDotLine))
                     self._draw_segment_3d(painter, (ux, uy, uz), (tx, ty, tz), cam_basis)
+                    # 绘制真实米制到达判定阈值虚线圈 (0.8m / 1.5m / 2.8m / 8.0m)
+                    if getattr(self.host, 'show_reach_rings', True) and reach_r > 0.05:
+                        ring_c = QColor("#00E676" if reached else color_hex)
+                        ring_c.setAlpha(150 if reached else 115)
+                        painter.setPen(QPen(ring_c, 1.25, Qt.DashLine))
+                        self._draw_circle_3d(painter, (tx, ty, tz), reach_r, cam_basis, segments=28)
                     if abs(tz) > 0.08:
                         stalk_t = QColor(t_col)
                         stalk_t.setAlpha(115)
@@ -721,18 +1332,42 @@ class Usv3DCanvas(QWidget):
                         painter.setFont(QFont("DejaVu Sans", 8))
                         painter.setPen(t_col.lighter(120))
                         z_str = f", {tz:.1f}m" if abs(tz) > 0.05 else ""
-                        painter.drawText(QPointF(pt_t[0] + 8, pt_t[1] + 4), f"🎯({tx:.1f}, {ty:.1f}{z_str})")
+                        painter.drawText(QPointF(pt_t[0] + 8, pt_t[1] + 4), f"({tx:.1f}, {ty:.1f}{z_str}) [R≤{reach_r:.1f}m]")
 
             p_u = self.project_point((ux, uy, uz), cam_basis)
             depth = p_u[2] if p_u else 1e6
             render_queue.append((depth, uid, usv, color_hex, p_u))
 
-        # 画家算法：由远及近绘制载具本体与标签
+        blink_on = (int(time.time() * 2.5) % 2) == 0
+
+        # 画家算法：由远及近绘制载具本体、武装水面光环、标签与矢量状态符号条
         render_queue.sort(key=lambda item: item[0], reverse=True)
         self._projected_usvs = []
         for depth, uid, usv, color_hex, p_u in render_queue:
             is_sel = (uid == self.selected_usv_id)
             is_leader = (uid in self.host._formation_leader_ids) or (usv.get('namespace') in self.host._formation_leader_ids)
+            is_follower = (uid in self.host._formation_follower_ids) or (usv.get('namespace') in self.host._formation_follower_ids)
+
+            # 武装状态地面/机体脚下直观光环 (绿实圈=已解锁 / 红虚圈=已加锁 / 橙红双虚圈=保护锁止)
+            if getattr(self.host, 'show_status_symbols', True):
+                pos_u = usv.get('position', {}) or {}
+                ux_r, uy_r, uz_r = float(pos_u.get('x', 0.0)), float(pos_u.get('y', 0.0)), float(pos_u.get('z', 0.0))
+                vis_sc = max(1.0, min(4.2, self.distance / 14.0))
+                halo_r = 0.56 * vis_sc
+                if bool(usv.get('protection_locked', False)):
+                    hc = QColor("#FF6D00")
+                    hc.setAlpha(185)
+                    painter.setPen(QPen(hc, 1.8, Qt.DashDotLine))
+                elif bool(usv.get('armed', False)):
+                    hc = QColor("#00E676")
+                    hc.setAlpha(175)
+                    painter.setPen(QPen(hc, 1.7, Qt.SolidLine))
+                else:
+                    hc = QColor("#FF5252")
+                    hc.setAlpha(130)
+                    painter.setPen(QPen(hc, 1.2, Qt.DotLine))
+                self._draw_circle_3d(painter, (ux_r, uy_r, uz_r), halo_r, cam_basis, segments=20)
+
             self._draw_vehicle_3d(painter, usv, color_hex, is_sel, is_leader, cam_basis)
             if p_u:
                 self._projected_usvs.append({
@@ -742,34 +1377,101 @@ class Usv3DCanvas(QWidget):
                     'depth': depth,
                     'usv': usv,
                 })
+                tag_top_y = p_u[1] - 28
                 if getattr(self.host, 'show_labels', True):
                     pos = usv.get('position', {}) or {}
                     uz = float(pos.get('z', 0.0))
                     vt = str(usv.get('vehicle_type', '') or '').strip().lower()
-                    vt_icon = {
-                        'bionic_airship': '🛸',
-                        'bionic_dolphin': '🐬',
-                        'flying_sphere': '🔮',
-                        'usv': '🚤',
-                        'usv_diff': '🚤',
-                    }.get(vt, '🚤')
-                    alt_tag = f" Z:{uz:+.1f}m" if abs(uz) > 0.08 or vt in ('bionic_airship', 'bionic_dolphin', 'flying_sphere') else ""
-                    tag_text = f"{vt_icon} {uid}{alt_tag}"
-                    fm = painter.fontMetrics()
+                    vt_prefix = {
+                        'bionic_airship': '[艇]',
+                        'airship': '[艇]',
+                        'bionic_dolphin': '[豚]',
+                        'dolphin': '[豚]',
+                        'flying_sphere': '[球]',
+                        'vector_sphere': '[矢球]',
+                        'sphere': '[球]',
+                        'uav': '[翼]',
+                        'usv': '[船]',
+                        'usv_diff': '[船]',
+                    }.get(vt, '[船]')
+                    alt_tag = f" Z:{uz:+.1f}m" if abs(uz) > 0.08 or vt in ('bionic_airship', 'bionic_dolphin', 'flying_sphere', 'vector_sphere') else ""
+                    is_rolling_lbl = bool(usv.get('barrel_rolling', False))
+                    roll_dir_lbl = int(usv.get('barrel_roll_dir', 0) or 0)
+                    roll_tag_3d = (" · [翻滚+]" if roll_dir_lbl >= 0 else " · [翻滚-]") if is_rolling_lbl else (
+                        " · [让位]" if bool(usv.get('yielding_active', False)) else ""
+                    )
+                    tag_text = f"{vt_prefix} {uid}{alt_tag}{roll_tag_3d}"
                     painter.setFont(QFont("DejaVu Sans", 9, QFont.Bold))
-                    tw = fm.horizontalAdvance(tag_text) + 12
+                    fm = painter.fontMetrics()
+                    tw = fm.horizontalAdvance(tag_text) + 14
                     th = 20
                     bx = p_u[0] - tw * 0.5
-                    by = p_u[1] - 28
-                    bg_c = QColor(12, 34, 56, 210) if is_sel else QColor(24, 36, 48, 175)
-                    bd_c = QColor("#00E5FF") if is_sel else QColor(color_hex)
-                    painter.setPen(QPen(bd_c, 1.4 if is_sel else 0.9))
+                    by = p_u[1] - 30
+                    tag_top_y = by
+                    bg_c = (
+                        QColor(8, 44, 62, 232) if (is_rolling_lbl and roll_dir_lbl >= 0) else (
+                            QColor(54, 14, 34, 232) if is_rolling_lbl else (
+                                QColor(12, 34, 56, 215) if is_sel else QColor(20, 32, 44, 185)
+                            )
+                        )
+                    )
+                    bd_c = (
+                        QColor("#00E5FF" if roll_dir_lbl >= 0 else "#FF4081") if is_rolling_lbl else (
+                            QColor("#00E5FF") if is_sel else (
+                                QColor("#00E676") if usv.get('armed', False) else QColor("#FF5252")
+                            )
+                        )
+                    )
+                    painter.setPen(QPen(bd_c, 2.0 if is_rolling_lbl else (1.5 if is_sel else 1.1)))
                     painter.setBrush(QBrush(bg_c))
                     painter.drawRoundedRect(QRectF(bx, by, tw, th), 4, 4)
-                    painter.setPen(QColor("#FFD700") if is_leader else QColor("#ECF0F1"))
+                    txt_c = QColor("#00E5FF" if roll_dir_lbl >= 0 else "#FF80AB") if is_rolling_lbl else (
+                        QColor("#FFD700") if is_leader else QColor("#ECF0F1")
+                    )
+                    painter.setPen(txt_c)
                     painter.drawText(QRectF(bx, by, tw, th), Qt.AlignCenter, tag_text)
 
-        # 6. 左下角紧凑视角与光标 HUD 叠加提示
+                # 在载具名称上方紧邻绘制一排高辨识度纯几何矢量功能符号 (小锁 + 模式 + 起降 + 编队 + 任务 + 外设 + 告警)
+                if getattr(self.host, 'show_status_symbols', True):
+                    badges = extract_usv_function_badges(usv, is_leader=is_leader, is_follower=is_follower, blink_on=blink_on)
+                    if badges:
+                        b_r = 7.6
+                        b_step = b_r * 2.0 + 3.0
+                        total_w = len(badges) * b_step - 3.0
+                        start_cx = p_u[0] - total_w * 0.5 + b_r
+                        b_cy = tag_top_y - b_r - 3.5
+                        # 半透明底座胶囊
+                        pill_bg = QColor(10, 18, 28, 175) if self._is_dark else QColor(245, 248, 252, 205)
+                        painter.setPen(Qt.NoPen)
+                        painter.setBrush(QBrush(pill_bg))
+                        painter.drawRoundedRect(
+                            QRectF(start_cx - b_r - 3.0, b_cy - b_r - 2.0, total_w + 6.0, b_r * 2.0 + 4.0),
+                            b_r + 2.0,
+                            b_r + 2.0,
+                        )
+                        for b_idx, b in enumerate(badges):
+                            # 第 0 个小锁符号略微放大突出显示
+                            cur_r = b_r + 1.0 if b_idx == 0 else b_r
+                            draw_qt_vector_badge(
+                                painter,
+                                start_cx + b_idx * b_step,
+                                b_cy,
+                                cur_r,
+                                b['kind'],
+                                b['color'],
+                                b['bg'],
+                                pulse=bool(b.get('pulse', False)),
+                            )
+
+        # 6a. 顶部集群全局态势胶囊栏 (武装统计小锁 + 集群任务状态 + 编队 + 随机巡航 + 灯光传染)
+        if getattr(self.host, 'show_status_symbols', True):
+            self._draw_cluster_status_banner(painter, w, online_usvs, blink_on, text_fg)
+
+        # 6b. 右上角可开关矢量符号图例卡片
+        if getattr(self.host, 'show_symbol_legend', False):
+            self._draw_symbol_legend_card(painter, w, h, text_fg)
+
+        # 6c. 左下角紧凑视角与光标 HUD 叠加提示
         hud_bg = QColor(15, 25, 36, 175) if self._is_dark else QColor(255, 255, 255, 195)
         painter.setPen(QPen(QColor(80, 130, 170, 110), 1.0))
         painter.setBrush(QBrush(hud_bg))
@@ -782,6 +1484,147 @@ class Usv3DCanvas(QWidget):
         hud_str = f" {proj_tag}  |  水面光标 X:{hx:.1f}m Y:{hy:.1f}m  |  左键旋转/点选 · 中键平移 · 滚轮缩放 · 右键下发三维目标"
         painter.drawText(hud_rect, Qt.AlignVCenter | Qt.AlignLeft, hud_str)
         painter.end()
+
+    def _draw_circle_3d(self, painter: QPainter, center_xyz, radius_m: float, cam_basis, segments: int = 24):
+        """在三维水平面 Z = center_z 绘制真实米制圆环（用于武装光环与目标到达阈值圈）。"""
+        cx, cy, cz = float(center_xyz[0]), float(center_xyz[1]), float(center_xyz[2])
+        pts_2d = []
+        for i in range(segments + 1):
+            a = (2.0 * pi * i) / segments
+            sp = self.project_point((cx + radius_m * cos(a), cy + radius_m * sin(a), cz), cam_basis)
+            if sp is None:
+                pts_2d = []
+                break
+            pts_2d.append(QPointF(sp[0], sp[1]))
+        for i in range(len(pts_2d) - 1):
+            painter.drawLine(pts_2d[i], pts_2d[i + 1])
+
+    def _draw_cluster_status_banner(self, painter: QPainter, canvas_w: int, online_usvs: list, blink_on: bool, text_fg: QColor):
+        """在态势画布左上角绘制集群全局功能状态胶囊条（带开锁/闭锁矢量图标）。"""
+        n_online = len(online_usvs)
+        n_armed = sum(1 for u in online_usvs if bool(u.get('armed', False)))
+        n_prot = sum(1 for u in online_usvs if bool(u.get('protection_locked', False)))
+        any_arm_pend = any(u.get('arm_cmd_pending') == 'arm' for u in online_usvs)
+        any_disarm_pend = any(u.get('arm_cmd_pending') == 'disarm' for u in online_usvs)
+        cc_states = {str(u.get('cluster_task_state') or 'idle').lower() for u in online_usvs}
+        any_random = any(bool(u.get('random_run_active', False)) for u in online_usvs)
+        any_infect = any(bool(u.get('led_infection_enabled', False)) for u in online_usvs)
+        any_sound = any(bool(u.get('sound_active', False)) for u in online_usvs)
+        any_neck = any(bool(u.get('neck_active', False)) for u in online_usvs)
+        has_form = bool(self.host._formation_leader_ids)
+
+        if n_online == 0:
+            lock_kind, lock_col, lock_bg = 'lock_closed', '#90A4AE', '#1C2630'
+            arm_str = "集群离线 (0/0)"
+        elif any_arm_pend:
+            lock_kind, lock_col, lock_bg = 'lock_open', '#00E5FF', '#0A2836'
+            arm_str = f"集群解锁下发中 ({n_armed}/{n_online})"
+        elif any_disarm_pend:
+            lock_kind, lock_col, lock_bg = 'lock_closed', '#FFB300', '#2E2106'
+            arm_str = f"集群加锁下发中 ({n_armed}/{n_online})"
+        elif n_armed == n_online:
+            lock_kind, lock_col, lock_bg = 'lock_open', '#00E676', '#0B2E1B'
+            arm_str = f"集群全部已解锁 ({n_armed}/{n_online})"
+        elif n_armed > 0:
+            lock_kind, lock_col, lock_bg = 'lock_open', '#FFD740', '#2B2408'
+            arm_str = f"部分解锁 ({n_armed}/{n_online})"
+        else:
+            lock_kind, lock_col, lock_bg = 'lock_closed', '#FF5252', '#2E1014'
+            arm_str = f"集群全部已加锁 (0/{n_online})"
+
+        if n_prot > 0:
+            arm_str += f" · 保护锁{n_prot}"
+
+        if 'running' in cc_states:
+            task_str = "任务:运行中"
+        elif 'paused' in cc_states:
+            task_str = "任务:已暂停"
+        else:
+            task_str = "任务:待命"
+
+        extras = [task_str]
+        if has_form:
+            extras.append(f"编队:{len(self.host._formation_leader_ids)}领/{len(self.host._formation_follower_ids)}从")
+        if any_random:
+            extras.append("随机巡航")
+        if any_infect:
+            extras.append("灯光传染")
+        if any_sound:
+            extras.append("声音开启")
+        if any_neck:
+            extras.append("摆颈开启")
+
+        summary_txt = f"{arm_str}   |   " + " · ".join(extras)
+        painter.setFont(QFont("DejaVu Sans", 8, QFont.Bold))
+        fm = painter.fontMetrics()
+        tw = min(canvas_w - 24, fm.horizontalAdvance(summary_txt) + 42)
+        rect = QRectF(10, 10, tw, 28)
+
+        bg = QColor(12, 22, 34, 205) if self._is_dark else QColor(255, 255, 255, 220)
+        bd = QColor(lock_col)
+        bd.setAlpha(185)
+        painter.setPen(QPen(bd, 1.3))
+        painter.setBrush(QBrush(bg))
+        painter.drawRoundedRect(rect, 14, 14)
+
+        draw_qt_vector_badge(painter, 24, 24, 9.0, lock_kind, lock_col, lock_bg, pulse=(any_arm_pend or any_disarm_pend) and not blink_on)
+        painter.setPen(text_fg)
+        painter.drawText(QRectF(39, 10, tw - 46, 28), Qt.AlignVCenter | Qt.AlignLeft, summary_txt)
+
+    def _draw_symbol_legend_card(self, painter: QPainter, canvas_w: int, canvas_h: int, text_fg: QColor):
+        """在画布右上角绘制纯几何矢量符号速查图例卡片。"""
+        items = [
+            ('lock_open', '#00E676', '#0B2E1B', '已解锁 (Armed / 绿锁打开)'),
+            ('lock_closed', '#FF5252', '#2E1014', '已加锁 (Disarmed / 红锁闭合)'),
+            ('lock_shield', '#FF6D00', '#2C1408', '降落锁桨保护 (需手动解锁)'),
+            ('mode_offboard', '#00E5FF', '#092834', 'OFFBOARD 自主制导模式'),
+            ('mode_hold', '#FFB300', '#2E2208', 'HOLD 定点驻留 / 暂停'),
+            ('mode_stabilized', '#B388FF', '#1F1433', 'STABILIZED / POSCTL 飞控模式'),
+            ('flight_takeoff', '#00E676', '#0A2E1A', '3D 正在起飞 / 高度到位(✔)'),
+            ('flight_land', '#FF9100', '#2E1B08', '3D 正在垂直降落'),
+            ('flight_barrel_roll', '#00E5FF', '#062B38', '海豚正在执行 360° 翻滚机动'),
+            ('role_leader', '#FFD700', '#2E2606', '编队领队(皇冠) / 跟随(>>)'),
+            ('role_departed', '#FF8A65', '#2E1812', '离群独立控制 / 临时让位(<->)'),
+            ('task_orbit', '#FFAB40', '#2E1D08', '盘旋机动 / 同步点(=) / 随机巡航'),
+            ('periph_led_infect', '#00E5FF', '#1A1F28', 'LED 灯光 / 传染外环'),
+            ('periph_sound', '#69F0AE', '#0C2B1D', '声音播报开启 (扬声器)'),
+            ('periph_neck', '#FF80AB', '#2E1220', '颈部摆动开启 (双向摆弧)'),
+            ('alert_warn', '#FF1744', '#330812', '飞控失控保护 / 低电量告警'),
+        ]
+        card_w = 246
+        row_h = 19
+        card_h = 30 + len(items) * row_h + 24
+        x0 = max(10, canvas_w - card_w - 12)
+        y0 = 10
+        if y0 + card_h > canvas_h - 40:
+            card_h = max(120, canvas_h - 50)
+
+        bg = QColor(12, 22, 34, 228) if self._is_dark else QColor(250, 252, 255, 238)
+        painter.setPen(QPen(QColor(80, 140, 190, 150), 1.2))
+        painter.setBrush(QBrush(bg))
+        painter.drawRoundedRect(QRectF(x0, y0, card_w, card_h), 8, 8)
+
+        painter.setFont(QFont("DejaVu Sans", 8, QFont.Bold))
+        painter.setPen(QColor("#00E5FF") if self._is_dark else QColor("#1F618D"))
+        painter.drawText(QRectF(x0 + 10, y0 + 5, card_w - 20, 18), Qt.AlignVCenter | Qt.AlignLeft, "态势图形符号图例 (点击[图例]收起)")
+
+        painter.setFont(QFont("DejaVu Sans", 8))
+        for idx, (kind, fg, bbg, desc) in enumerate(items):
+            ry = y0 + 27 + idx * row_h
+            if ry + row_h > y0 + card_h - 18:
+                break
+            draw_qt_vector_badge(painter, x0 + 18, ry + row_h * 0.5, 7.2, kind, fg, bbg)
+            painter.setPen(text_fg)
+            painter.drawText(QRectF(x0 + 32, ry, card_w - 38, row_h), Qt.AlignVCenter | Qt.AlignLeft, desc)
+
+        # 底部到达阈值说明行
+        painter.setPen(QColor("#80CBC4") if self._is_dark else QColor("#117864"))
+        painter.setFont(QFont("DejaVu Sans", 7))
+        painter.drawText(
+            QRectF(x0 + 10, y0 + card_h - 20, card_w - 16, 16),
+            Qt.AlignVCenter | Qt.AlignLeft,
+            "虚线圆 R≤: 船0.8m | 球1.5m | 豚2.8m | 艇8.0m",
+        )
 
     def _draw_segment_3d(self, painter: QPainter, p0, p1, cam_basis):
         s0 = self.project_point(p0, cam_basis)
@@ -955,6 +1798,9 @@ class UsvPlotWindow(QWidget):
         self.show_nav_task = True
         self.show_preview = True
         self.show_grid = True
+        self.show_status_symbols = True
+        self.show_reach_rings = True
+        self.show_symbol_legend = False
         self.auto_scale = True
         
         # Position Trackers
@@ -1021,6 +1867,20 @@ class UsvPlotWindow(QWidget):
         self.btn_quick_3d_goal.clicked.connect(lambda: self.open_send_3d_target_dialog())
         ctrl_layout.addWidget(self.btn_quick_3d_goal)
 
+        self.btn_toggle_symbols = QPushButton("❖ 状态符号")
+        self.btn_toggle_symbols.setCheckable(True)
+        self.btn_toggle_symbols.setChecked(True)
+        self.btn_toggle_symbols.setToolTip("显示/隐藏载具小锁(解锁/加锁/保护锁)、飞控模式、起降、编队、外设及机架到达阈值圈")
+        self.btn_toggle_symbols.clicked.connect(self._on_toggle_status_symbols)
+        ctrl_layout.addWidget(self.btn_toggle_symbols)
+
+        self.btn_toggle_legend = QPushButton("❔ 符号图例")
+        self.btn_toggle_legend.setCheckable(True)
+        self.btn_toggle_legend.setChecked(False)
+        self.btn_toggle_legend.setToolTip("展开/收起右上角图形状态符号与机架到达阈值速查图例")
+        self.btn_toggle_legend.clicked.connect(self._on_toggle_symbol_legend)
+        ctrl_layout.addWidget(self.btn_toggle_legend)
+
         ctrl_layout.addStretch(1)
 
         self.info_label = QLabel("Waiting for data...")
@@ -1058,10 +1918,15 @@ class UsvPlotWindow(QWidget):
         self.artists = {
             'usv_polys': {},    # {usv_id: Polygon (数据坐标1:1, grid≤2m时使用)}
             'usv_scatters': {}, # {usv_id: PathCollection (scatter, grid>2m时使用)}
+            'usv_arm_halos': {}, # {usv_id: Line2D/PathCollection 武装状态光环}
+            'usv_roll_rings': {}, # {usv_id: PathCollection 海豚实时翻滚高亮双旋光环}
+            'usv_lock_badges': {}, # {usv_id: PathCollection 纯矢量小锁符号}
+            'usv_func_badges': {}, # {usv_id: [PathCollection, ...] 其他功能矢量符号}
             'usv_labels': {},   # {usv_id: Text}
             'usv_trails': {},   # {usv_id: Line2D}
             'nav_lines': {},    # {usv_id: Line2D}
             'nav_markers': {},  # {usv_id: Line2D (marker)}
+            'nav_reach_circles': {}, # {usv_id: patches.Circle 真实米制机架到达阈值圈}
             'nav_labels': {},   # {usv_id: Text (target coordinates)}
             'nav_sync_markers': {}, # {usv_id: Text ('=' for sync/wait)}
             'preview_lines': {}, # {usv_id: Line2D}
@@ -1071,6 +1936,8 @@ class UsvPlotWindow(QWidget):
             'preview_markers_maneuver': {}, # {usv_id: PathCollection} (Rings for maneuvers)
             'preview_labels_start': {},  # {usv_id: Text (USV ID at start)}
             'preview_sync_texts': {},    # {usv_id: [Text, ...] for '=' at sync points}
+            'cluster_banner_2d': None,   # 2D 顶部集群全局状态文本胶囊
+            'legend_box_2d': None,       # 2D 右上角图例文本框
             'home_marker': None, # Home marker aritst
             'area_center_marker': None # Area Center marker (Red Cross)
         }
@@ -1197,7 +2064,7 @@ class UsvPlotWindow(QWidget):
             QCheckBox {{
                 background-color: transparent;
                 color: {fg_color};
-                font-size: 14px;
+                font-size: 10pt;
                 spacing: 5px;
             }}
             QPushButton {{
@@ -1206,7 +2073,7 @@ class UsvPlotWindow(QWidget):
                 border: none;
                 padding: 8px 15px;
                 border-radius: 5px;
-                font-size: 14px;
+                font-size: 10pt;
                 font-weight: bold;
             }}
             QPushButton:hover {{
@@ -1215,7 +2082,7 @@ class UsvPlotWindow(QWidget):
             QLabel {{
                 background-color: transparent;
                 color: {fg_color};
-                font-size: 14px;
+                font-size: 10pt;
             }}
         """
         self.setStyleSheet(style_sheet)
@@ -1262,23 +2129,23 @@ class UsvPlotWindow(QWidget):
     def _refresh_mode_btn_styles(self, is_dark: bool = True):
         active_style = (
             "QPushButton { background-color: #16a085; color: #ffffff; border: 1px solid #1abc9c; "
-            "padding: 4px 10px; border-radius: 4px; font-size: 13px; font-weight: bold; }"
+            "padding: 4px 10px; border-radius: 4px; font-size: 10pt; font-weight: bold; }"
         )
         inactive_bg = "#34495e" if is_dark else "#dce4ec"
         inactive_fg = "#ecf0f1" if is_dark else "#2c3e50"
         inactive_style = (
             f"QPushButton {{ background-color: {inactive_bg}; color: {inactive_fg}; border: none; "
-            f"padding: 4px 10px; border-radius: 4px; font-size: 13px; font-weight: bold; }}"
+            f"padding: 4px 10px; border-radius: 4px; font-size: 10pt; font-weight: bold; }}"
             f"QPushButton:hover {{ background-color: #2980b9; color: #ffffff; }}"
         )
         sub_style = (
             f"QPushButton {{ background-color: {inactive_bg}; color: {inactive_fg}; border: none; "
-            f"padding: 3px 8px; border-radius: 4px; font-size: 12px; }}"
+            f"padding: 3px 8px; border-radius: 4px; font-size: 10pt; }}"
             f"QPushButton:hover {{ background-color: #3498db; color: #ffffff; }}"
         )
         goal_style = (
             "QPushButton { background-color: #e67e22; color: #ffffff; border: none; "
-            "padding: 4px 10px; border-radius: 4px; font-size: 13px; font-weight: bold; }"
+            "padding: 4px 10px; border-radius: 4px; font-size: 10pt; font-weight: bold; }"
             "QPushButton:hover { background-color: #d35400; }"
         )
         is_3d = getattr(self, 'view_mode', '3d') == '3d'
@@ -1292,6 +2159,21 @@ class UsvPlotWindow(QWidget):
                 btn.setStyleSheet(sub_style)
         if hasattr(self, 'btn_quick_3d_goal'):
             self.btn_quick_3d_goal.setStyleSheet(goal_style)
+        if hasattr(self, 'btn_toggle_symbols'):
+            self.btn_toggle_symbols.setStyleSheet(active_style if getattr(self, 'show_status_symbols', True) else inactive_style)
+        if hasattr(self, 'btn_toggle_legend'):
+            self.btn_toggle_legend.setStyleSheet(active_style if getattr(self, 'show_symbol_legend', False) else sub_style)
+
+    def _on_toggle_status_symbols(self, checked: bool):
+        self.show_status_symbols = bool(checked)
+        self.show_reach_rings = bool(checked)
+        self._refresh_mode_btn_styles(getattr(self.canvas_3d, '_is_dark', True))
+        self.update_plot()
+
+    def _on_toggle_symbol_legend(self, checked: bool):
+        self.show_symbol_legend = bool(checked)
+        self._refresh_mode_btn_styles(getattr(self.canvas_3d, '_is_dark', True))
+        self.update_plot()
 
     def set_view_mode(self, mode: str):
         self.view_mode = '2d' if str(mode).lower() == '2d' else '3d'
@@ -1528,6 +2410,8 @@ class UsvPlotWindow(QWidget):
                 'step': step,
                 'pos': (x_final, y_final, z_final),
                 'maneuver_type': m_type,
+                'maneuver_trigger_progress': float(item.get('maneuver_trigger_progress', -1.0)) if isinstance(item, dict) else -1.0,
+                'maneuver_trigger_after_m': float(item.get('maneuver_trigger_after_m', 0.0) or 0.0) if isinstance(item, dict) else 0.0,
                 'led': item.get('led') if isinstance(item, dict) else None,
                 'nav_mode': (item.get('nav_mode') or 0) if isinstance(item, dict) else 0,
                 'usv_id': uid
@@ -1789,8 +2673,25 @@ class UsvPlotWindow(QWidget):
                         except Exception:
                             pass
 
-                    # 3. Maneuver Rings
-                    maneuver_points = [(p['pos'][0], p['pos'][1]) for p in points if p.get('maneuver_type', 0) == 1]
+                    # 3. Maneuver Rings (ROTATE=1 画在目标航点；ROLL=2 按 trigger_progress / trigger_after_m 画在航段实际翻滚位置！)
+                    maneuver_points = []
+                    for idx_p, p in enumerate(points):
+                        m_t = p.get('maneuver_type', 0)
+                        if m_t == 1:
+                            maneuver_points.append((p['pos'][0], p['pos'][1]))
+                        elif m_t == 2:
+                            if idx_p > 0:
+                                x0, y0 = points[idx_p - 1]['pos'][0], points[idx_p - 1]['pos'][1]
+                                x1, y1 = p['pos'][0], p['pos'][1]
+                                seg_l = hypot(x1 - x0, y1 - y0)
+                                aft_m = float(p.get('maneuver_trigger_after_m', 0.0) or 0.0)
+                                raw_pr = float(p.get('maneuver_trigger_progress', -1.0))
+                                ratio = min(1.0, max(0.0, aft_m / seg_l)) if (aft_m > 1e-3 and seg_l > 1e-3) else (
+                                    min(1.0, max(0.0, raw_pr)) if raw_pr >= 0.0 else 0.5
+                                )
+                                maneuver_points.append((x0 + ratio * (x1 - x0), y0 + ratio * (y1 - y0)))
+                            else:
+                                maneuver_points.append((p['pos'][0], p['pos'][1]))
                     if maneuver_points:
                         mx, my = zip(*maneuver_points)
                         if uid not in self.artists['preview_markers_maneuver']:
@@ -1908,7 +2809,9 @@ class UsvPlotWindow(QWidget):
                     scatter.set_paths([rotated_marker.get_path().transformed(rotated_marker.get_transform())])
                     scatter.set_visible(True)
             
-            # --- 3b. 领队外圈光环 ---
+            # --- 3b. 领队外圈光环与武装状态光环 ---
+            is_leader = (usv_id in self._formation_leader_ids) or (str(usv_id).lstrip('/') in self._formation_leader_ids)
+            is_follower = (usv_id in self._formation_follower_ids) or (str(usv_id).lstrip('/') in self._formation_follower_ids)
             if is_leader:
                 if usv_id not in self._formation_rings:
                     ring = self.ax.scatter([x], [y], s=1200, c='none',
@@ -1921,6 +2824,91 @@ class UsvPlotWindow(QWidget):
                     ring.set_visible(True)
             elif usv_id in self._formation_rings:
                 self._formation_rings[usv_id].set_visible(False)
+
+            # 2D 海豚实时 360° 翻滚外圈旋回提示环
+            is_rolling_2d = bool(usv.get('barrel_rolling', False))
+            roll_dir_2d = int(usv.get('barrel_roll_dir', 0) or 0)
+            if is_rolling_2d:
+                r_col_2d = '#00E5FF' if roll_dir_2d >= 0 else '#FF4081'
+                r_alpha_2d = 0.95 if blink_on else 0.55
+                if usv_id not in self.artists['usv_roll_rings']:
+                    self.artists['usv_roll_rings'][usv_id] = self.ax.scatter(
+                        [x], [y], s=1420, c='none', marker='o',
+                        edgecolors=r_col_2d, linewidths=2.2, linestyles='--', alpha=r_alpha_2d, zorder=11
+                    )
+                else:
+                    rr_sc = self.artists['usv_roll_rings'][usv_id]
+                    rr_sc.set_offsets([[x, y]])
+                    rr_sc.set_edgecolors([r_col_2d])
+                    rr_sc.set_alpha(r_alpha_2d)
+                    rr_sc.set_visible(True)
+            elif usv_id in self.artists['usv_roll_rings']:
+                self.artists['usv_roll_rings'][usv_id].set_visible(False)
+
+            # 2D 武装状态光环 + 纯几何矢量小锁与多功能状态符号条
+            if getattr(self, 'show_status_symbols', True):
+                armed_flag = bool(usv.get('armed', False))
+                prot_flag = bool(usv.get('protection_locked', False))
+                halo_col = '#FF6D00' if prot_flag else ('#00E676' if armed_flag else '#FF5252')
+                halo_ls = '-.' if prot_flag else ('-' if armed_flag else ':')
+                if usv_id not in self.artists['usv_arm_halos']:
+                    halo_sc = self.ax.scatter(
+                        [x], [y], s=860, c='none', marker='o',
+                        edgecolors=halo_col, linewidths=1.5, linestyles=halo_ls, alpha=0.75, zorder=9
+                    )
+                    self.artists['usv_arm_halos'][usv_id] = halo_sc
+                else:
+                    halo_sc = self.artists['usv_arm_halos'][usv_id]
+                    halo_sc.set_offsets([[x, y]])
+                    halo_sc.set_edgecolors([halo_col])
+                    halo_sc.set_linestyle(halo_ls)
+                    halo_sc.set_visible(True)
+
+                badges = extract_usv_function_badges(usv, is_leader=is_leader, is_follower=is_follower, blink_on=blink_on)
+                # 第 0 个徽章：纯几何矢量小锁 (MPL_PADLOCK_OPEN_PATH / MPL_PADLOCK_CLOSED_PATH)
+                lock_b = badges[0]
+                lock_path = MPL_PADLOCK_OPEN_PATH if lock_b['kind'] == 'lock_open' else MPL_PADLOCK_CLOSED_PATH
+                n_badges = len(badges)
+                step_pts = 13.0
+                start_dx_pts = -0.5 * (n_badges - 1) * step_pts
+                lock_trans = offset_copy(self.ax.transData, fig=self.figure, x=start_dx_pts, y=28.0, units='points')
+                if usv_id in self.artists['usv_lock_badges']:
+                    try:
+                        self.artists['usv_lock_badges'][usv_id].remove()
+                    except Exception:
+                        pass
+                self.artists['usv_lock_badges'][usv_id] = self.ax.scatter(
+                    [x], [y], s=145, c=[lock_b['color']], marker=lock_path,
+                    edgecolors='#101820', linewidths=0.7, zorder=15, transform=lock_trans
+                )
+
+                # 其余功能符号 (飞控模式 / 起降 / 编队 / 机动 / 灯光 / 声音 / 摆颈 / 告警)
+                old_f_list = self.artists['usv_func_badges'].pop(usv_id, [])
+                for oa in old_f_list:
+                    try:
+                        oa.remove()
+                    except Exception:
+                        pass
+                new_f_list = []
+                for b_i, fb in enumerate(badges[1:], start=1):
+                    f_trans = offset_copy(
+                        self.ax.transData, fig=self.figure,
+                        x=start_dx_pts + b_i * step_pts, y=28.0, units='points'
+                    )
+                    mk = MPL_BADGE_MARKERS.get(fb['kind'], 'o')
+                    fa_sc = self.ax.scatter(
+                        [x], [y], s=72, c=[fb['color']], marker=mk,
+                        edgecolors='#101820', linewidths=0.7, zorder=15, transform=f_trans
+                    )
+                    new_f_list.append(fa_sc)
+                self.artists['usv_func_badges'][usv_id] = new_f_list
+            else:
+                if usv_id in self.artists['usv_arm_halos']:
+                    self.artists['usv_arm_halos'][usv_id].set_visible(False)
+                if usv_id in self.artists['usv_lock_badges']:
+                    self.artists['usv_lock_badges'][usv_id].set_visible(False)
+                for oa in self.artists['usv_func_badges'].get(usv_id, []):
+                    oa.set_visible(False)
 
             # --- 4. Update/Create 3D Trail ---
             z = float(pos.get('z', 0.0))
@@ -1945,7 +2933,7 @@ class UsvPlotWindow(QWidget):
             elif usv_id in self.artists['usv_trails']:
                  self.artists['usv_trails'][usv_id].set_visible(False)
 
-            # --- 5. Navigation Task ---
+            # --- 5. Navigation Task + 自适应机架到达阈值圈 ---
             nav_target = usv.get('nav_target_cache')
             if self.show_nav_task and nav_target:
                 tx, ty = nav_target.get('x'), nav_target.get('y')
@@ -1954,6 +2942,7 @@ class UsvPlotWindow(QWidget):
                 # 根据是否到达选择颜色：未到达用红色，已到达用绿色
                 marker_color = '#2ecc71' if target_reached else '#e74c3c'  # 绿色 / 红色
                 if tx is not None and ty is not None:
+                    reach_r = resolve_usv_reach_xy_m(usv, nav_target)
                     # Line
                     if usv_id not in self.artists['nav_lines']:
                         line, = self.ax.plot([x, tx], [y, ty], color=color_hex, linestyle=':', alpha=0.8, linewidth=1.5)
@@ -1963,6 +2952,25 @@ class UsvPlotWindow(QWidget):
                         line.set_data([x, tx], [y, ty])
                         line.set_color(color_hex)
                         line.set_visible(True)
+
+                    # 真实米制机架到达阈值虚线圆 (0.8m / 1.5m / 2.8m / 8.0m)
+                    if getattr(self, 'show_reach_rings', True) and reach_r > 0.05:
+                        rc_col = '#2ecc71' if target_reached else color_hex
+                        if usv_id not in self.artists['nav_reach_circles']:
+                            circ = patches.Circle(
+                                (tx, ty), radius=reach_r, fill=False,
+                                edgecolor=rc_col, linestyle='--', linewidth=1.2, alpha=0.55, zorder=6
+                            )
+                            self.ax.add_patch(circ)
+                            self.artists['nav_reach_circles'][usv_id] = circ
+                        else:
+                            circ = self.artists['nav_reach_circles'][usv_id]
+                            circ.center = (tx, ty)
+                            circ.set_radius(reach_r)
+                            circ.set_edgecolor(rc_col)
+                            circ.set_visible(True)
+                    elif usv_id in self.artists['nav_reach_circles']:
+                        self.artists['nav_reach_circles'][usv_id].set_visible(False)
 
                     # Marker - prefer using led color for target if provided
                     nav_led_val = None
@@ -2000,9 +3008,9 @@ class UsvPlotWindow(QWidget):
                         if usv_id in self.artists['nav_sync_markers']:
                             self.artists['nav_sync_markers'][usv_id].set_visible(False)
 
-                    # Nav Target Label (XYZ Coordinates)
+                    # Nav Target Label (XYZ Coordinates + 机架到达阈值半径)
                     z_lbl = f", {tz:.1f}" if abs(tz) > 0.05 else ""
-                    label_text = f"({tx:.1f}, {ty:.1f}{z_lbl})"
+                    label_text = f"({tx:.1f}, {ty:.1f}{z_lbl}) R≤{reach_r:.1f}m"
                     if usv_id not in self.artists['nav_labels']:
                         text = self.ax.text(tx, ty + 1.0, label_text,
                                            color=color_hex, fontsize=8, ha='center',
@@ -2020,31 +3028,54 @@ class UsvPlotWindow(QWidget):
             else:
                 if usv_id in self.artists['nav_lines']: self.artists['nav_lines'][usv_id].set_visible(False)
                 if usv_id in self.artists['nav_markers']: self.artists['nav_markers'][usv_id].set_visible(False)
+                if usv_id in self.artists['nav_reach_circles']: self.artists['nav_reach_circles'][usv_id].set_visible(False)
                 if usv_id in self.artists['nav_labels']: self.artists['nav_labels'][usv_id].set_visible(False)
                 if usv_id in self.artists['nav_sync_markers']: self.artists['nav_sync_markers'][usv_id].set_visible(False)
 
-            # --- 6. Label ---
+            # --- 6. Label (固定像素上移 12pt，确保不随地图缩放漂移，且避免无字库 Emoji) ---
             if self.show_labels:
-                # 编队角色标注
                 role_prefix = ""
                 label_color = '#ecf0f1'
-                if usv_id in self._formation_leader_ids:
-                    role_prefix = "👑 "
-                    label_color = '#FFD700'  # 金色
-                elif usv_id in self._formation_follower_ids:
-                    role_prefix = "↝ "
-                
-                label_str = f"{role_prefix}{usv_id}"
+                if is_leader:
+                    role_prefix = "[领] "
+                    label_color = '#FFD700'
+                elif is_follower:
+                    role_prefix = "[从] "
+                elif bool(usv.get('excluded_from_cluster', False)):
+                    role_prefix = "[离] "
+                mode_short = str(usv.get('mode', '') or '').strip().upper()
+                mode_tag_2d = f" · {mode_short[:4]}" if mode_short and mode_short not in ('UNKNOWN', 'N/A') else ""
+                roll_tag_2d = ""
+                if is_rolling_2d:
+                    roll_tag_2d = " · [翻滚+]" if roll_dir_2d >= 0 else " · [翻滚-]"
+                    label_color = '#00E5FF' if roll_dir_2d >= 0 else '#FF80AB'
+                elif bool(usv.get('yielding_active', False)):
+                    roll_tag_2d = " · [让位]"
+                label_str = f"{role_prefix}{clean_id}{mode_tag_2d}{roll_tag_2d}"
+                lbl_trans = offset_copy(self.ax.transData, fig=self.figure, x=0.0, y=13.0, units='points')
+                bd_2d = ('#00E5FF' if roll_dir_2d >= 0 else '#FF4081') if is_rolling_2d else (
+                    '#00E676' if bool(usv.get('armed', False)) else '#FF5252'
+                )
                 if usv_id not in self.artists['usv_labels']:
-                    text = self.ax.text(x, y + 1.5, label_str, 
-                            color=label_color, fontsize=9, ha='center',
-                            bbox=dict(facecolor='#2c3e50', alpha=0.5, edgecolor='none', pad=2))
+                    text = self.ax.text(
+                        x, y, label_str,
+                        color=label_color, fontsize=8.5, ha='center', va='center', zorder=14,
+                        transform=lbl_trans,
+                        bbox=dict(facecolor='#142230', alpha=0.78, edgecolor=bd_2d, linewidth=1.0, boxstyle='round,pad=0.22')
+                    )
                     self.artists['usv_labels'][usv_id] = text
                 else:
                     text = self.artists['usv_labels'][usv_id]
-                    text.set_position((x, y + 1.5))
+                    text.set_transform(lbl_trans)
+                    text.set_position((x, y))
                     text.set_text(label_str)
                     text.set_color(label_color)
+                    try:
+                        bp = text.get_bbox_patch()
+                        if bp is not None:
+                            bp.set_edgecolor(bd_2d)
+                    except Exception:
+                        pass
                     text.set_visible(True)
             elif usv_id in self.artists['usv_labels']:
                 self.artists['usv_labels'][usv_id].set_visible(False)
@@ -2055,14 +3086,72 @@ class UsvPlotWindow(QWidget):
 
         # --- Cleanup stale artists ---
         active_key = 'usv_polys' if self._usv_render_mode == 'polygon' else 'usv_scatters'
-        for uid in list(self.artists[active_key].keys()):
+        for uid in list(self.artists[active_key].keys()) + list(self.artists['usv_lock_badges'].keys()):
             if uid not in active_usv_ids:
-                self.artists[active_key][uid].set_visible(False)
+                if uid in self.artists[active_key]: self.artists[active_key][uid].set_visible(False)
                 if uid in self.artists['usv_labels']: self.artists['usv_labels'][uid].set_visible(False)
+                if uid in self.artists['usv_arm_halos']: self.artists['usv_arm_halos'][uid].set_visible(False)
+                if uid in self.artists['usv_roll_rings']: self.artists['usv_roll_rings'][uid].set_visible(False)
+                if uid in self.artists['usv_lock_badges']: self.artists['usv_lock_badges'][uid].set_visible(False)
+                for oa in self.artists['usv_func_badges'].get(uid, []):
+                    oa.set_visible(False)
+                if uid in self.artists['nav_reach_circles']: self.artists['nav_reach_circles'][uid].set_visible(False)
                 if uid in self.artists['nav_labels']: self.artists['nav_labels'][uid].set_visible(False)
                 if uid in self.artists['nav_sync_markers']: self.artists['nav_sync_markers'][uid].set_visible(False)
                 if uid in self._formation_rings: self._formation_rings[uid].set_visible(False)
-                # Trails persist usually, but maybe hide them? Keeping them for now.
+
+        # --- 2D 顶部集群全局状态胶囊 & 右上角图例框 ---
+        online_now = [u for u in usv_list if u.get('connected', False)]
+        if getattr(self, 'show_status_symbols', True):
+            n_on = len(online_now)
+            n_arm = sum(1 for u in online_now if bool(u.get('armed', False)))
+            arm_hdr = f"[已解锁 {n_arm}/{n_on}]" if n_arm > 0 else f"[已加锁 0/{n_on}]"
+            cc_st = {str(u.get('cluster_task_state') or 'idle').lower() for u in online_now}
+            t_hdr = "任务:运行中" if 'running' in cc_st else ("任务:已暂停" if 'paused' in cc_st else "任务:待命")
+            banner_2d_txt = f"{arm_hdr}  |  {t_hdr}"
+            if self._formation_leader_ids:
+                banner_2d_txt += f"  |  编队:{len(self._formation_leader_ids)}领/{len(self._formation_follower_ids)}从"
+            b_edge = '#00E676' if (n_on > 0 and n_arm == n_on) else ('#FFD740' if n_arm > 0 else '#FF5252')
+            if self.artists['cluster_banner_2d'] is None:
+                self.artists['cluster_banner_2d'] = self.ax.text(
+                    0.015, 0.975, banner_2d_txt, transform=self.ax.transAxes,
+                    fontsize=8.5, fontweight='bold', color='#ECF0F1', va='top', ha='left', zorder=20,
+                    bbox=dict(facecolor='#101C28', alpha=0.85, edgecolor=b_edge, linewidth=1.2, boxstyle='round,pad=0.35')
+                )
+            else:
+                cb = self.artists['cluster_banner_2d']
+                cb.set_text(banner_2d_txt)
+                try:
+                    if cb.get_bbox_patch() is not None:
+                        cb.get_bbox_patch().set_edgecolor(b_edge)
+                except Exception:
+                    pass
+                cb.set_visible(True)
+        elif self.artists['cluster_banner_2d'] is not None:
+            self.artists['cluster_banner_2d'].set_visible(False)
+
+        if getattr(self, 'show_symbol_legend', False):
+            leg_txt = (
+                "【图形状态符号图例】\n"
+                "● 绿开锁 / 绿实圈 : 已解锁 (Armed)\n"
+                "● 红闭锁 / 红虚圈 : 已加锁 (Disarmed)\n"
+                "● 橙闭锁 / 点划圈 : 降落锁桨保护\n"
+                "● > 蓝青 : OFFBOARD   ■ 琥珀 : HOLD\n"
+                "● ▲ 绿 / ▼ 橙 : 3D起飞 / 降落\n"
+                "● ↻ 青 / 粉外圈 : 海豚实时翻滚中\n"
+                "● ★ 金色 : 编队领队   ◆ 天蓝 : 跟随\n"
+                "● 虚线圆 R≤ : 船0.8m 球1.5m 豚2.8m 艇8.0m"
+            )
+            if self.artists['legend_box_2d'] is None:
+                self.artists['legend_box_2d'] = self.ax.text(
+                    0.985, 0.975, leg_txt, transform=self.ax.transAxes,
+                    fontsize=8, color='#ECF0F1', va='top', ha='right', zorder=20,
+                    bbox=dict(facecolor='#101C28', alpha=0.90, edgecolor='#3498DB', linewidth=1.1, boxstyle='round,pad=0.45')
+                )
+            else:
+                self.artists['legend_box_2d'].set_visible(True)
+        elif self.artists['legend_box_2d'] is not None:
+            self.artists['legend_box_2d'].set_visible(False)
 
         # --- 7. Auto Scale ---
         if self.auto_scale:
@@ -2254,8 +3343,15 @@ class UsvPlotWindow(QWidget):
         led = usv_data.get('led_status', {})
         nav = usv_data.get('nav_target_cache', {})
         
+        reach_r = resolve_usv_reach_xy_m(usv_data, nav if isinstance(nav, dict) else None)
+        reach_z = float(usv_data.get('reach_z_threshold', 0.0) or 0.0)
+        badges = extract_usv_function_badges(usv_data)
+        badge_tips = " / ".join(b['tip'] for b in badges) if badges else "N/A"
+        
         info = f"<h3>USV/UAV: {usv_id} <small>[{vt} | {str(pm).upper()}]</small></h3>"
-        info += f"<b>State:</b> {usv_data.get('mode', 'N/A')} | Armed={usv_data.get('armed', False)}<br>"
+        info += f"<b>State:</b> {usv_data.get('mode', 'N/A')} | Armed={usv_data.get('armed', False)} | ProtLocked={usv_data.get('protection_locked', False)}<br>"
+        info += f"<b>Active Symbols:</b> {badge_tips}<br>"
+        info += f"<b>Arrival Threshold:</b> XY ≤ {reach_r:.2f}m" + (f", Z ≤ {reach_z:.2f}m<br>" if reach_z > 0.01 else " (2D Surface)<br>")
         info += f"<b>3D Position:</b> X={pos.get('x',0):.2f}m, Y={pos.get('y',0):.2f}m, Z={pos.get('z',0):.2f}m<br>"
         info += f"<b>Heading:</b> {usv_data.get('heading', degrees(float(usv_data.get('yaw', 0.0)))):.1f}°<br>"
         info += f"<b>3D Speed:</b> {sqrt(vel.get('x',0)**2 + vel.get('y',0)**2 + vel.get('z',0)**2):.2f} m/s (Vz={vel.get('z',0):.2f} m/s)<br>"

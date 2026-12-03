@@ -21,10 +21,13 @@ float32 arrival_quality_threshold      # 到达质量阈值(0.0-1.0)，默认0.8
 
 # ==================== 特殊机动 (Maneuver) 定义 ====================
 int8 MANEUVER_TYPE_NONE=0              # 默认: 普通导航(GOTO)
-int8 MANEUVER_TYPE_ROTATE=1            # 原地旋转模式
+int8 MANEUVER_TYPE_ROTATE=1            # 原地偏航旋转模式
+int8 MANEUVER_TYPE_ROLL=2              # 巡航横滚(翻滚一周)模式: maneuver_param >0 为 roll正(右滚一周), <0 为 roll负(左滚一周)
 
 int8 maneuver_type                     # 机动类型
-float32 maneuver_param                 # 机动参数: 若type=ROTATE, 则表示旋转圈数(如 3.0 或 -3.0)
+float32 maneuver_param                 # 机动参数: ROTATE 时表示偏航圈数; ROLL 时表示横滚圈数与正负方向(默认 +1.0 / -1.0)
+float32 maneuver_trigger_progress      # 机动触发航段进度 [0.0, 1.0]: 0.5(推荐默认)=航段正中间50%处且航向对正后触发; <0 表示走机载默认(0.5)
+float32 maneuver_trigger_after_m       # 机动触发离开起点距离(米): >0 时优先按距离触发，<=0 时按 maneuver_trigger_progress 比例触发
 
 float32 timeout                        # 超时时间(秒)
 

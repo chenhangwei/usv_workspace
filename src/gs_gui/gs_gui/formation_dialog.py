@@ -261,7 +261,7 @@ class FormationDialog(QDialog):
         # --- 编队说明 ---
         info_label = QLabel("💡 领队导航由集群任务控制，编队跟随者将自动排除在集群任务之外")
         _info_color = '#AAAAAA' if is_dark_theme() else '#666666'
-        info_label.setStyleSheet(f"color: {_info_color}; font-size: 11px;")
+        info_label.setStyleSheet(f"color: {_info_color}; font-size: 10pt;")
         info_label.setWordWrap(True)
         config_layout.addWidget(info_label)
 
@@ -355,7 +355,7 @@ class FormationDialog(QDialog):
                 background-color: #2E7D32;
                 color: white;
                 font-weight: bold;
-                font-size: 14px;
+                font-size: 10pt;
                 border-radius: 6px;
             }
             QPushButton:hover {
@@ -381,7 +381,7 @@ class FormationDialog(QDialog):
         self.preview_info_label = QLabel("选择跟随者后更新预览")
         self.preview_info_label.setAlignment(Qt.AlignCenter)
         _info_color2 = '#AAAAAA' if is_dark_theme() else '#666666'
-        self.preview_info_label.setStyleSheet(f"color: {_info_color2}; font-size: 11px;")
+        self.preview_info_label.setStyleSheet(f"color: {_info_color2}; font-size: 10pt;")
         preview_layout.addWidget(self.preview_info_label)
 
         main_layout.addWidget(preview_group, 1)

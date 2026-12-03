@@ -49,7 +49,7 @@ class SetHomeDialog(QDialog):
             "使用局部坐标系 (ENU: 东-北-天)，单位为米。"
         )
         info_label.setWordWrap(True)
-        info_label.setStyleSheet("color: #888; font-size: 11px; padding: 10px; background-color: #2a2a2a; border-radius: 5px;")
+        info_label.setStyleSheet("color: #888; font-size: 10pt; padding: 10px; background-color: #2a2a2a; border-radius: 5px;")
         layout.addWidget(info_label)
         
         # USV 选择
@@ -57,7 +57,7 @@ class SetHomeDialog(QDialog):
         usv_layout = QVBoxLayout(usv_group)
         
         self.usv_combo = QComboBox()
-        self.usv_combo.setStyleSheet("font-size: 12px; padding: 5px;")
+        self.usv_combo.setStyleSheet("font-size: 10pt; padding: 5px;")
         
         if self.usv_list:
             for usv in self.usv_list:

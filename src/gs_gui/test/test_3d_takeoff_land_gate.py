@@ -81,6 +81,9 @@ def test_3d_vehicles_takeoff_climb_and_land_protection_lock(
     )
     node = UsvControlPx4Node()
     try:
+        # Regression check: 20Hz setpoint timer & 1Hz feedback timer must be active!
+        assert hasattr(node, 'timer') and node.timer is not None
+        assert hasattr(node, 'feedback_timer') and node.feedback_timer is not None
         assert pytest.approx(node.takeoff_altitude, abs=1e-3) == expected_takeoff_z
         assert pytest.approx(node.landing_altitude, abs=1e-3) == expected_land_z
 
@@ -105,8 +108,8 @@ def test_3d_vehicles_takeoff_climb_and_land_protection_lock(
 
         node.publish_setpoint()
         assert len(published_sp) >= 1
-        # PX4 NED Z must be negative of preset takeoff_altitude
-        assert pytest.approx(float(published_sp[-1].position[2]), abs=1e-3) == -expected_takeoff_z
+        # Smooth vertical climb ramp starts from ground toward -expected_takeoff_z in NED
+        assert -expected_takeoff_z <= float(published_sp[-1].position[2]) < 0.0
 
         # Simulate reaching preset takeoff altitude
         node.current_position = _make_local_pos(enu_z=expected_takeoff_z)
@@ -259,3 +262,112 @@ def test_cluster_start_gate_requires_3d_takeoff_preset_height():
     cc.set_cluster_target_point_callback(targets)
     assert cc._state == ClusterTaskState.IDLE
     assert '保护锁止' in fake_node.ros_signal.node_warning.emitted[-1][0]
+
+
+def test_instant_step_handover_and_coasting_idle_decel():
+    """Verify:
+    1) GroundStation immediately dispatches Step N+1 inside mark_usv_goal_result without 5s timer stall;
+    2) 3D UsvControlPx4Node smoothly decelerates with velocity=0 before latching idle position anchor,
+       eliminating the 180-deg backward snapback when coasting past a waypoint!
+    """
+    # --- Part 1: Instant step handover in ClusterController ---
+    assert GroundStationNode.CLUSTER_TARGET_PUBLISH_PERIOD <= 0.5
+    fake_node = types.SimpleNamespace()
+    fake_node._usv_vehicle_type = {'usv_01': 'bionic_dolphin'}
+    fake_node._usv_platform_mode = {'usv_01': '3d'}
+    fake_node._usv_default_altitude = {'usv_01': 6.0}
+    fake_node._usv_landing_altitude = {}
+    fake_node._usv_reach_z = {'usv_01': 1.2}
+    fake_node.usv_states = {
+        'usv_01': {'connected': True, 'armed': True, 'protection_locked': False, 'position': {'z': 6.0}},
+    }
+    fake_node._usv_nav_target_cache = {}
+    fake_node.current_targets = []
+    fake_node.run_step = 0
+    fake_node.usv_target_number = 0
+    fake_node.max_step = 0
+    fake_node.MIN_ACK_RATE_FOR_PROCEED = 0.8
+    fake_node._step_timeout = 25.0
+    fake_node._max_retries = 3
+    fake_node.ros_signal = types.SimpleNamespace(
+        node_warning=_DummySignal(),
+        node_info=_DummySignal(),
+        cluster_progress_update=_DummySignal(),
+        nav_status_update=_DummySignal(),
+    )
+    fake_node.get_logger = lambda: types.SimpleNamespace(
+        info=lambda *_: None, warn=lambda *_: None, warning=lambda *_: None, error=lambda *_: None, debug=lambda *_: None
+    )
+    fake_node.get_clock = lambda: types.SimpleNamespace(
+        now=lambda: types.SimpleNamespace(nanoseconds=2_000_000_000)
+    )
+    fake_node.has_parameter = lambda *_: False
+    fake_node.get_parameter = lambda *_: types.SimpleNamespace(value=False)
+    fake_node.command_processor = CommandProcessor(fake_node)
+    fake_node.is_3d_vehicle = types.MethodType(GroundStationNode.is_3d_vehicle, fake_node)
+    fake_node.get_vehicle_required_takeoff_z = types.MethodType(
+        GroundStationNode.get_vehicle_required_takeoff_z, fake_node
+    )
+    fake_node.validate_3d_cluster_takeoff_ready = types.MethodType(
+        GroundStationNode.validate_3d_cluster_takeoff_ready, fake_node
+    )
+
+    sent_steps = []
+    fake_node.send_nav_goal_via_topic = lambda uid, *args, **kwargs: sent_steps.append(
+        (uid, int(kwargs.get('step', 0)), bool(kwargs.get('is_lookahead', False)))
+    )
+    fake_node.set_velocity_settings = lambda *args, **kwargs: None
+
+    cc = ClusterController(fake_node)
+    cc._lookahead_enabled = False
+
+    targets = [
+        {'usv_id': 'usv_01', 'step': 1, 'sync': False, 'position': {'x': 10.0, 'y': 0.0, 'z': 6.0}},
+        {'usv_id': 'usv_01', 'step': 2, 'sync': False, 'position': {'x': 20.0, 'y': 15.0, 'z': 6.0}},
+    ]
+    cc.set_cluster_target_point_callback(targets)
+    cc.publish_cluster_targets_callback()
+    assert sent_steps == [('usv_01', 1, False)]
+
+    # Simulate usv_01 reaching step 1: step 2 MUST be dispatched immediately!
+    cc.mark_usv_goal_result('usv_01', success=True, goal_step=1)
+    assert cc._usv_step_progress['usv_01'] == 2
+    assert sent_steps == [('usv_01', 1, False), ('usv_01', 2, False)]
+    cc.stop_cluster_task('done')
+
+    # --- Part 2: Smooth coasting decel before latching 3D idle hold anchor ---
+    if rclpy.ok():
+        rclpy.shutdown()
+    rclpy.init(args=['--ros-args', '-p', 'platform_mode:=3d', '-p', 'vehicle_type:=bionic_dolphin'])
+    ctrl = UsvControlPx4Node()
+    try:
+        sp_out = []
+        mode_out = []
+        ctrl.setpoint_pub.publish = lambda m: sp_out.append(m)
+        ctrl.offboard_mode_pub.publish = lambda m: mode_out.append(m)
+        ctrl.vehicle_status = _make_vehicle_status(armed=True)
+
+        # Coasting at 0.95 m/s right after target reached -> velocity decel mode, _idle_hold_ned stays None
+        pos_fast = _make_local_pos(ned_x=-17.7, ned_y=-27.0, enu_z=6.0, heading=0.5)
+        pos_fast.vx = 0.95
+        pos_fast.vy = 0.0
+        ctrl.current_position = pos_fast
+        ctrl._idle_hold_ned = None
+        ctrl._publish_idle_hold_setpoint()
+        assert ctrl._idle_hold_ned is None
+        assert mode_out[-1].velocity is True and mode_out[-1].position is False
+        assert float(sp_out[-1].velocity[0]) == 0.0 and float(sp_out[-1].velocity[1]) == 0.0
+
+        # Once coasted down to 0.10 m/s at (-19.8, -25.6), anchor latches at the settled position!
+        pos_slow = _make_local_pos(ned_x=-19.8, ned_y=-25.6, enu_z=6.0, heading=0.5)
+        pos_slow.vx = 0.10
+        pos_slow.vy = 0.0
+        ctrl.current_position = pos_slow
+        ctrl._publish_idle_hold_setpoint()
+        assert ctrl._idle_hold_ned is not None
+        assert pytest.approx(ctrl._idle_hold_ned[0], abs=1e-3) == -19.8
+        assert mode_out[-1].position is True and mode_out[-1].velocity is False
+    finally:
+        ctrl.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()

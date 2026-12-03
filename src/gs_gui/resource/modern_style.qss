@@ -6,8 +6,8 @@
 
 /* ==================== 全局样式 ==================== */
 * {
-    font-family: "Segoe UI", "Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC", sans-serif;
-    font-size: 14pt;  /* 从 10pt 增大到 14pt，emoji 更清晰 */
+    font-family: "Ubuntu", "DejaVu Sans", "WenQuanYi Micro Hei", "Noto Sans CJK SC", sans-serif;
+    font-size: 10pt;
 }
 
 QMainWindow {
@@ -15,7 +15,7 @@ QMainWindow {
 }
 
 QWidget {
-    color: #e0e0e0;
+    color: #f5f7fa;
     background-color: #1e1e1e;
 }
 
@@ -42,6 +42,7 @@ QGroupBox::title {
 QTableView {
     background-color: #2b2b2b;
     alternate-background-color: #323232;
+    color: #ffffff;
     selection-background-color: #0d47a1;
     selection-color: #ffffff;
     border: 1px solid #3a3a3a;
@@ -165,8 +166,8 @@ QPushButton#departed_land_pushButton:hover {
 /* ==================== 输入框 LineEdit/SpinBox ==================== */
 QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox {
     background-color: #2b2b2b;
-    color: #e0e0e0;
-    border: 1px solid #3a3a3a;
+    color: #ffffff;
+    border: 1px solid #4a5568;
     border-radius: 4px;
     padding: 5px;
     selection-background-color: #1976d2;
@@ -227,14 +228,14 @@ QComboBox QAbstractItemView {
 
 /* ==================== 标签 Label ==================== */
 QLabel {
-    color: #e0e0e0;
+    color: #f5f7fa;
     background-color: transparent;
 }
 
 /* ==================== 文本框 TextEdit/PlainTextEdit ==================== */
 QTextEdit, QPlainTextEdit {
     background-color: #1e1e1e;
-    color: #e0e0e0;
+    color: #ffffff;
     border: 1px solid #3a3a3a;
     border-radius: 4px;
     padding: 5px;
@@ -289,13 +290,15 @@ QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {
 /* ==================== 菜单栏 MenuBar ==================== */
 QMenuBar {
     background-color: #252525;
-    color: #e0e0e0;
+    color: #f5f7fa;
     border-bottom: 1px solid #3a3a3a;
+    font-size: 10pt;
 }
 
 QMenuBar::item {
     background-color: transparent;
     padding: 5px 10px;
+    font-size: 10pt;
 }
 
 QMenuBar::item:selected {
@@ -305,12 +308,14 @@ QMenuBar::item:selected {
 
 QMenu {
     background-color: #2b2b2b;
-    color: #e0e0e0;
+    color: #f5f7fa;
     border: 1px solid #3a3a3a;
+    font-size: 10pt;
 }
 
 QMenu::item {
     padding: 5px 25px 5px 15px;
+    font-size: 10pt;
 }
 
 QMenu::item:selected {
@@ -337,7 +342,7 @@ QProgressBar {
     border-radius: 5px;
     background-color: #2b2b2b;
     text-align: center;
-    color: #e0e0e0;
+    color: #ffffff;
     height: 20px;
 }
 
@@ -350,11 +355,11 @@ QProgressBar::chunk {
 /* ==================== 工具提示 ToolTip ==================== */
 QToolTip {
     background-color: #424242;
-    color: #e0e0e0;
+    color: #ffffff;
     border: 1px solid #4fc3f7;
     border-radius: 4px;
     padding: 5px;
-    font-size: 14pt;  /* 统一为 14pt */
+    font-size: 10pt;
 }
 
 /* ==================== 分隔器 Splitter ==================== */

@@ -226,11 +226,11 @@ class ElasticPanelWindow(QDialog):
                 }
                 QFrame#elasticHeaderBar QPushButton {
                     background-color: #1b2838;
-                    color: #d8e9f8;
+                    color: #ffffff;
                     border: 1px solid #355270;
                     border-radius: 4px;
                     padding: 1px 8px;
-                    font-size: 9pt;
+                    font-size: 10pt;
                 }
                 QFrame#elasticHeaderBar QPushButton:hover {
                     border-color: #00f2ff;
@@ -259,7 +259,7 @@ class ElasticPanelWindow(QDialog):
                     border: 1px solid #b0c4de;
                     border-radius: 4px;
                     padding: 1px 8px;
-                    font-size: 9pt;
+                    font-size: 10pt;
                 }
                 QFrame#elasticHeaderBar QPushButton:hover {
                     border-color: #0078d7;
@@ -319,13 +319,14 @@ class MainWindow(QMainWindow):
         self.style_manager = StyleManager(self)
         self.style_manager.load_theme('modern_dark')
         
-        # 设置全局字体大小
+        # 设置全局字体大小（统一所有文字、符号及菜单为 10pt）
         # 必须在 StyleManager 之后设置，以避免被主题覆盖
-        # 可选值：9(默认小), 10(稍大), 11(中等), 12(较大), 13(大), 14(很大)
         from PyQt5.QtGui import QFont
         app_font = QFont()
-        app_font.setPointSize(11)  # 设置为 11pt，更精致紧凑
+        app_font.setPointSize(10)
         QApplication.instance().setFont(app_font)
+        if hasattr(self.ui, 'menubar'):
+            self.ui.menubar.setFont(app_font)
         
         # 初始化UI工具
         self.ui_utils = UIUtils(self.ui, self)
@@ -873,6 +874,15 @@ class MainWindow(QMainWindow):
         self.action_param_config.setToolTip("通过串口直连配置飞控参数")
         tools_menu.addAction(self.action_param_config)
 
+        tools_menu.addSeparator()
+
+        # 异构导航与避让日志报告生成
+        self.action_generate_nav_report = QAction("📊 生成最新航行日志报告 (HTML)", self)
+        self.action_generate_nav_report.setShortcut("Ctrl+R")
+        self.action_generate_nav_report.setToolTip("自动分析 ~/usv_logs 最新会话 (2D/3D) 并打开交互式 HTML 报告")
+        self.action_generate_nav_report.triggered.connect(self.generate_latest_nav_report)
+        tools_menu.addAction(self.action_generate_nav_report)
+
         # 设置菜单
         settings_menu = self.ui.menubar.addMenu("设置(&S)")
         
@@ -915,6 +925,172 @@ class MainWindow(QMainWindow):
         self.action_about = QAction("ℹ 关于", self)
         self.action_about.triggered.connect(self.show_about_dialog)
         help_menu.addAction(self.action_about)
+
+    def _resolve_analyze_nav_log_script(self):
+        """定位 tools/analyze_nav_log.py 脚本路径"""
+        from pathlib import Path
+        here = Path(__file__).resolve()
+        candidates = [
+            here.parents[2] / 'tools' / 'analyze_nav_log.py',
+            Path.home() / 'usv_workspace' / 'src' / 'tools' / 'analyze_nav_log.py',
+        ]
+        for c in candidates:
+            if c.is_file():
+                return c
+        return None
+
+    def _open_local_html_report(self, html_file) -> str:
+        """在 WSL2 / Linux 桌面环境中打开本地 HTML 报告，返回打开方式说明"""
+        import os
+        import shutil
+        import subprocess
+        import tempfile
+        import threading
+        import webbrowser
+        from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+        from pathlib import Path
+
+        resolved = Path(html_file).resolve()
+
+        # 1) WSL2 环境优先通过 Windows 宿主默认浏览器打开（避免容器内无 xdg-open 浏览器报错）
+        is_wsl = bool(os.environ.get('WSL_DISTRO_NAME') or os.environ.get('WSL_INTEROP'))
+        if not is_wsl:
+            try:
+                is_wsl = 'microsoft' in Path('/proc/sys/kernel/osrelease').read_text(encoding='utf-8').lower()
+            except OSError:
+                is_wsl = False
+
+        if is_wsl:
+            # 启动轻量本地只读静态服务，避免浏览器拦截 \\wsl.localhost 本地文件路径或脚本资源
+            report_dir = str(resolved.parent)
+            srv_info = getattr(self, '_nav_report_http', None)
+            if srv_info is None or srv_info[0] != report_dir:
+                if srv_info is not None:
+                    try:
+                        srv_info[1].shutdown()
+                    except Exception:
+                        pass
+
+                class _QuietHandler(SimpleHTTPRequestHandler):
+                    def __init__(self, *args, **kwargs):
+                        super().__init__(*args, directory=report_dir, **kwargs)
+
+                    def log_message(self, _fmt, *_args):
+                        pass
+
+                httpd = ThreadingHTTPServer(('127.0.0.1', 0), _QuietHandler)
+                port = httpd.server_address[1]
+                threading.Thread(target=httpd.serve_forever, daemon=True).start()
+                self._nav_report_http = (report_dir, httpd, port)
+            else:
+                port = srv_info[2]
+
+            report_url = f'http://127.0.0.1:{port}/{resolved.name}'
+            ps_exe = shutil.which('powershell.exe') or '/mnt/c/WINDOWS/System32/WindowsPowerShell/v1.0/powershell.exe'
+            explorer_exe = shutil.which('explorer.exe') or '/mnt/c/WINDOWS/explorer.exe'
+            cmd_exe = shutil.which('cmd.exe') or '/mnt/c/WINDOWS/system32/cmd.exe'
+
+            if Path(ps_exe).is_file():
+                subprocess.Popen(
+                    [ps_exe, '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden',
+                     '-Command', f'Start-Process "{report_url}"'],
+                    cwd=tempfile.gettempdir(),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                return f'Windows 默认浏览器 ({report_url})'
+            if Path(explorer_exe).is_file():
+                subprocess.Popen(
+                    [explorer_exe, report_url],
+                    cwd=tempfile.gettempdir(),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                return f'Windows Explorer ({report_url})'
+            if Path(cmd_exe).is_file():
+                subprocess.Popen(
+                    [cmd_exe, '/c', 'start', '', report_url],
+                    cwd='/mnt/c',
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                return f'Windows CMD ({report_url})'
+
+        # 2) 原生 Linux 桌面环境检测真实可用的 GUI 浏览器（不盲调缺失 MIME 的 xdg-open）
+        for browser_bin in ('wslview', 'google-chrome', 'microsoft-edge', 'chromium', 'chromium-browser', 'firefox'):
+            found = shutil.which(browser_bin)
+            if found:
+                subprocess.Popen(
+                    [found, str(resolved)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                return browser_bin
+
+        # 3) 兜底
+        if shutil.which('xdg-open'):
+            res = subprocess.run(
+                ['xdg-open', str(resolved)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            if res.returncode == 0:
+                return 'xdg-open'
+        try:
+            if webbrowser.open(resolved.as_uri()):
+                return 'webbrowser'
+        except Exception:
+            pass
+        return ''
+
+    def generate_latest_nav_report(self):
+        """后台运行 analyze_nav_log.py --latest-session 并在完成后打开 HTML 报告"""
+        import sys
+        from pathlib import Path
+        from PyQt5.QtCore import QProcess
+
+        script_path = self._resolve_analyze_nav_log_script()
+        if script_path is None:
+            self.ui_utils.append_info("❌ 未找到日志报告脚本 tools/analyze_nav_log.py")
+            return
+
+        if getattr(self, '_nav_report_proc', None) is not None and self._nav_report_proc.state() != QProcess.NotRunning:
+            self.ui_utils.append_info("⏳ 航行报告正在生成中，请稍候...")
+            return
+
+        self.ui_utils.append_info("📊 正在分析 ~/usv_logs 最新会话并生成交互式 HTML 报告...")
+        if hasattr(self, 'btn_hud_nav_report'):
+            self.btn_hud_nav_report.setEnabled(False)
+            self.btn_hud_nav_report.setText("⏳ 生成中...")
+
+        proc = QProcess(self)
+        self._nav_report_proc = proc
+
+        def _on_finished(exit_code, _exit_status):
+            if hasattr(self, 'btn_hud_nav_report'):
+                self.btn_hud_nav_report.setEnabled(True)
+                self.btn_hud_nav_report.setText("📈 航行报告")
+            out_txt = bytes(proc.readAllStandardOutput()).decode('utf-8', errors='replace')
+            err_txt = bytes(proc.readAllStandardError()).decode('utf-8', errors='replace')
+            html_file = None
+            for line in out_txt.splitlines():
+                if 'HTML报告:' in line:
+                    cand = line.split('HTML报告:', 1)[1].strip()
+                    if Path(cand).is_file():
+                        html_file = Path(cand)
+            if exit_code == 0 and html_file is not None:
+                opener = self._open_local_html_report(html_file)
+                if opener:
+                    self.ui_utils.append_info(f"✅ 航行报告已生成并由 {opener} 打开: {html_file}")
+                else:
+                    self.ui_utils.append_info(f"✅ 航行报告已生成（请手动用浏览器打开）: {html_file}")
+            else:
+                tail = (err_txt or out_txt).strip().splitlines()[-3:]
+                self.ui_utils.append_info(f"⚠️ 航行报告生成异常 (code={exit_code}): {' | '.join(tail)}")
+
+        proc.finished.connect(_on_finished)
+        proc.start(sys.executable, [str(script_path), '--latest-session'])
 
     def _is_dark_theme(self):
         """判断当前是否为深色主题"""
@@ -1015,7 +1191,7 @@ class MainWindow(QMainWindow):
                 }
                 QLabel#dbTitle {
                     font-family: "Impact", sans-serif;
-                    font-size: 14pt;
+                    font-size: 10pt;
                     color: #000;
                     background-color: #00f2ff;
                     padding: 2px 5px;
@@ -1023,20 +1199,20 @@ class MainWindow(QMainWindow):
                 }
                 QLabel#dbState {
                     font-family: "Consolas", monospace;
-                    font-size: 12pt;
+                    font-size: 10pt;
                     color: #00f2ff;
                     font-weight: bold;
                 }
                 QLabel#dbInfo {
                     font-family: "Consolas", monospace;
                     font-size: 10pt;
-                    color: #00f2ff;
+                    color: #66f7ff;
                 }
                 QProgressBar#dbProgress {
                     border: 1px solid #00f2ff;
                     border-radius: 2px;
                     text-align: center;
-                    color: #00f2ff;
+                    color: #ffffff;
                     background-color: #001122;
                     font-family: "Consolas", monospace;
                     font-weight: bold;
@@ -1051,7 +1227,7 @@ class MainWindow(QMainWindow):
                 QTableWidget {
                     background-color: #1a1a1a;
                     alternate-background-color: #222222;
-                    color: #e0e0e0;
+                    color: #ffffff;
                     gridline-color: transparent;
                     border: none;
                     font-family: 'Consolas', 'Monaco', monospace;
@@ -1073,7 +1249,7 @@ class MainWindow(QMainWindow):
                     border-bottom: 1px solid #00f2ff;
                     font-weight: bold;
                     text-transform: uppercase;
-                    font-size: 9pt;
+                    font-size: 10pt;
                 }
             """
         else:
@@ -1091,7 +1267,7 @@ class MainWindow(QMainWindow):
                 }
                 QLabel#dbTitle {
                     font-family: "Segoe UI Black", "Arial Black", sans-serif;
-                    font-size: 14pt;
+                    font-size: 10pt;
                     color: #ffffff;
                     background-color: #0078d7;
                     padding: 2px 5px;
@@ -1099,7 +1275,7 @@ class MainWindow(QMainWindow):
                 }
                 QLabel#dbState {
                     font-family: "Consolas", monospace;
-                    font-size: 12pt;
+                    font-size: 10pt;
                     color: #0078d7;
                     font-weight: bold;
                 }
@@ -1149,7 +1325,7 @@ class MainWindow(QMainWindow):
                     border-bottom: 2px solid #0078d7;
                     font-weight: bold;
                     text-transform: uppercase;
-                    font-size: 9pt;
+                    font-size: 10pt;
                 }
             """
 
@@ -1176,7 +1352,7 @@ class MainWindow(QMainWindow):
                     border-top-right-radius: 4px;
                     margin-right: 2px;
                     font-family: "Segoe UI", sans-serif;
-                    font-size: 11pt;
+                    font-size: 10pt;
                 }
                 QTabBar::tab:selected {
                     background: #1e1e1e;
@@ -1203,7 +1379,7 @@ class MainWindow(QMainWindow):
                     border-top-right-radius: 4px;
                     margin-right: 2px;
                     font-family: "Segoe UI", sans-serif;
-                    font-size: 11pt;
+                    font-size: 10pt;
                     border: 1px solid #e0e0e0;
                     border-bottom: none;
                 }
@@ -1227,12 +1403,12 @@ class MainWindow(QMainWindow):
             self.cluster_status_label.setStyleSheet("""
                 QLabel {
                     background-color: #2D2D2D;
-                    color: #888888;
+                    color: #e0e6ed;
                     border: 1px solid #444444;
                     border-radius: 4px;
                     padding: 4px;
                     font-weight: bold;
-                    font-size: 13px;
+                    font-size: 10pt;
                 }
             """)
         else:
@@ -1244,7 +1420,7 @@ class MainWindow(QMainWindow):
                     border-radius: 4px;
                     padding: 4px;
                     font-weight: bold;
-                    font-size: 13px;
+                    font-size: 10pt;
                 }
             """)
 
@@ -1507,11 +1683,20 @@ limitations under the License.
 
     def _init_top_hud_bar(self, parent_layout):
         """初始化 3D 主界面顶部的紧凑型任务仪表盘与弹性窗口呼出栏"""
+        from PyQt5.QtWidgets import QScrollArea
+        self.hud_scroll_area = QScrollArea()
+        self.hud_scroll_area.setFrameShape(QFrame.NoFrame)
+        self.hud_scroll_area.setWidgetResizable(True)
+        self.hud_scroll_area.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.hud_scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.hud_scroll_area.setFixedHeight(52)
+        self.hud_scroll_area.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+
         self.hud_bar = QFrame()
         self.hud_bar.setObjectName("main3DHudBar")
         hud_layout = QHBoxLayout(self.hud_bar)
-        hud_layout.setContentsMargins(8, 5, 8, 5)
-        hud_layout.setSpacing(6)
+        hud_layout.setContentsMargins(6, 4, 6, 4)
+        hud_layout.setSpacing(4)
 
         # 弹性窗口呼出按钮组
         self.btn_elastic_fleet = QPushButton("☷ 集群/离群列表 (0/0)")
@@ -1584,12 +1769,18 @@ limitations under the License.
         self.btn_hud_cluster_stop.clicked.connect(self.stop_cluster_task)
         hud_layout.addWidget(self.btn_hud_cluster_stop)
 
+        self.btn_hud_nav_report = QPushButton("📈 航行报告")
+        self.btn_hud_nav_report.setToolTip("分析 ~/usv_logs 最新异构 2D/3D 会话并打开交互式 HTML 报告 (Ctrl+R)")
+        self.btn_hud_nav_report.clicked.connect(self.generate_latest_nav_report)
+        hud_layout.addWidget(self.btn_hud_nav_report)
+
         hud_layout.addStretch(1)
 
         # 内嵌紧凑型科幻任务仪表盘（保留完整字段属性供 _update_mission_dashboard 驱动）
         self._init_mission_dashboard(hud_layout)
 
-        parent_layout.addWidget(self.hud_bar)
+        self.hud_scroll_area.setWidget(self.hud_bar)
+        parent_layout.addWidget(self.hud_scroll_area)
 
     def _update_hud_bar_style(self, theme_name):
         """更新 3D 主界面顶部 HUD 栏样式"""
@@ -1608,8 +1799,8 @@ limitations under the License.
                     color: #dcebf7;
                     border: 1px solid #2b4c6f;
                     border-radius: 4px;
-                    padding: 4px 10px;
-                    font-size: 9.5pt;
+                    padding: 3px 6px;
+                    font-size: 10pt;
                     font-weight: 600;
                 }
                 QFrame#main3DHudBar QPushButton:hover {
@@ -1634,8 +1825,8 @@ limitations under the License.
                     color: #1f364d;
                     border: 1px solid #b8cfe5;
                     border-radius: 4px;
-                    padding: 4px 10px;
-                    font-size: 9.5pt;
+                    padding: 3px 6px;
+                    font-size: 10pt;
                     font-weight: 600;
                 }
                 QFrame#main3DHudBar QPushButton:hover {
@@ -1722,12 +1913,12 @@ limitations under the License.
         """初始化紧凑型科幻任务仪表盘（嵌入主界面顶部 HUD 条）"""
         self.mission_dashboard = QFrame()
         self.mission_dashboard.setFixedHeight(38)
-        self.mission_dashboard.setMinimumWidth(420)
+        self.mission_dashboard.setMinimumWidth(300)
         self.mission_dashboard.setObjectName("missionDashboard")
 
         db_layout = QHBoxLayout(self.mission_dashboard)
-        db_layout.setContentsMargins(10, 3, 10, 3)
-        db_layout.setSpacing(10)
+        db_layout.setContentsMargins(8, 3, 8, 3)
+        db_layout.setSpacing(6)
 
         title_label = QLabel("MISSION")
         title_label.setObjectName("dbTitle")
@@ -2439,10 +2630,21 @@ limitations under the License.
         row = self._nav_feedback_row_map[usv_id]
         dist = feedback.distance_to_goal
         abs_err = abs(feedback.heading_error)
+
+        # 按机架读取当前生效的到达判定阈值（替代旧版写死 1.5m）
+        reach_thr = 1.5
+        try:
+            if hasattr(self, 'ros_node') and self.ros_node is not None and hasattr(self.ros_node, 'get_effective_arrival_thresholds'):
+                reach_thr, _ = self.ros_node.get_effective_arrival_thresholds(usv_id)
+            elif hasattr(self, 'state_handler'):
+                st_cached = self.state_handler._usv_state_cache.get(usv_id, {}) or {}
+                reach_thr = float(st_cached.get('reach_xy_threshold') or st_cached.get('nav_arrival_threshold') or 1.5)
+        except Exception:
+            reach_thr = 1.5
         
         # 更新状态颜色
         status_item = self.nav_feedback_table.item(row, 0)
-        if dist < 1.5:
+        if dist < reach_thr:
             status_item.setText("✔")
             status_item.setForeground(QColor("#4caf50")) # 绿色
         elif abs_err > 30.0:
@@ -2482,8 +2684,8 @@ limitations under the License.
                         background-color: #0a0a0a;
                         text-align: center;
                         color: #ffffff;
-                        font-size: 8pt;
-                        height: 16px;
+                        font-size: 10pt;
+                        height: 18px;
                     }
                     QProgressBar::chunk {
                         background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #004e92, stop:1 #00f2ff);
@@ -2497,8 +2699,8 @@ limitations under the License.
                         background-color: #f0f0f0;
                         text-align: center;
                         color: #333333;
-                        font-size: 8pt;
-                        height: 16px;
+                        font-size: 10pt;
+                        height: 18px;
                     }
                     QProgressBar::chunk {
                         background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #4da6ff, stop:1 #0078d7);
@@ -2508,9 +2710,9 @@ limitations under the License.
         
         bar.setValue(progress_val)
         bar.setFormat(f"{dist:.1f}m")
-        # 触发高亮动画：当接近目标（dist < 1.5）或进度接近满值时，高亮渐变持续 3 秒
+        # 触发高亮动画：当进入机架到达阈值圈（dist < reach_thr）或进度接近满值时，高亮渐变持续 3 秒
         try:
-            if dist < 1.5 or progress_val >= 99:
+            if dist < reach_thr or progress_val >= 99:
                 # 如果已有正在进行的高亮，重启它以保证可见性
                 existing = self._nav_feedback_highlight.get(usv_id)
                 if existing:
@@ -3051,18 +3253,29 @@ limitations under the License.
                 QMessageBox.warning(self, "ROS 未就绪", "ROS 节点尚未初始化，无法下发到达阈值")
                 return
 
-            # 默认值：上次设置值（持久化），否则 2.0m
+            # 默认值：优先显示已选中机架的当前有效阈值，否则读取上次值或 1.5m
+            usv_info = self.table_manager.get_selected_usv_info(is_cluster=True)
+            if usv_info is None:
+                usv_info = self.table_manager.get_selected_usv_info(is_cluster=False)
+            selected_ns = usv_info.get('namespace') if isinstance(usv_info, dict) else None
+
             try:
-                default_val = float(self.settings.value('nav_arrival_threshold_last', 2.0))
+                if selected_ns and hasattr(self.ros_node, 'get_effective_arrival_thresholds'):
+                    default_val, _ = self.ros_node.get_effective_arrival_thresholds(selected_ns)
+                else:
+                    default_val = float(self.settings.value('nav_arrival_threshold_last', 1.5))
+                    if default_val <= 0.0:
+                        default_val = 1.5
             except Exception:
-                default_val = 2.0
+                default_val = 1.5
 
             value, ok = QInputDialog.getDouble(
                 self,
-                "设置到达阈值",
-                "请输入到达阈值（米）\n说明：距离 < 阈值 即判定到达。",
+                "设置到达阈值 (输入 0 恢复机架自适应默认)",
+                "请输入到达阈值（米，输入 0.00 恢复按机架尺度自动匹配）\n"
+                "机架默认：无人船 0.80m | 飞行球 1.50m | 仿生海豚 2.80m | 巨型飞艇 8.00m",
                 value=default_val,
-                min=0.1,
+                min=0.0,
                 max=100.0,
                 decimals=2,
             )
@@ -3071,15 +3284,11 @@ limitations under the License.
 
             # 保存默认值
             try:
-                self.settings.setValue('nav_arrival_threshold_last', float(value))
+                if float(value) > 0.0:
+                    self.settings.setValue('nav_arrival_threshold_last', float(value))
+                self.settings.setValue('nav_auto_airframe_arrival_last', float(value) <= 0.0)
             except Exception:
                 pass
-
-            # 选中 USV 优先；否则对全部在线 USV 生效
-            usv_info = self.table_manager.get_selected_usv_info(is_cluster=True)
-            if usv_info is None:
-                usv_info = self.table_manager.get_selected_usv_info(is_cluster=False)
-            selected_ns = usv_info.get('namespace') if isinstance(usv_info, dict) else None
 
             online_usvs = self.list_manager.usv_online_list
             online_ids = [u.get('namespace') for u in online_usvs if isinstance(u, dict) and u.get('namespace')]
@@ -3110,9 +3319,18 @@ limitations under the License.
 
             ok_send = self.ros_node.set_nav_arrival_threshold(target_ids, float(value))
             if ok_send:
-                self.ui_utils.append_info(
-                    f"✅ 已下发到达阈值 {float(value):.2f}m → {len(target_ids)} 艘 USV: {', '.join(target_ids)}"
-                )
+                if float(value) <= 0.0:
+                    detail = ", ".join(
+                        f"{uid}={self.ros_node.get_effective_arrival_thresholds(uid)[0]:.2f}m"
+                        for uid in target_ids
+                    )
+                    self.ui_utils.append_info(
+                        f"✅ 已恢复机架自适应到达阈值 → {len(target_ids)} 艘载具 ({detail})"
+                    )
+                else:
+                    self.ui_utils.append_info(
+                        f"✅ 已下发手动到达阈值 {float(value):.2f}m → {len(target_ids)} 艘载具: {', '.join(target_ids)}"
+                    )
             else:
                 self.ui_utils.append_warning("❌ 下发到达阈值失败（请检查 USV 是否已注册/桥接是否正常）")
 
@@ -3132,17 +3350,24 @@ limitations under the License.
 
             # 获取上次的设置
             try:
-                last_arrival = float(self.settings.value('nav_arrival_threshold_last', 2.0))
-                last_switch = float(self.settings.value('nav_switch_threshold_last', 1.0))
+                last_arrival = float(self.settings.value('nav_arrival_threshold_last', 1.5))
+                if last_arrival <= 0.0:
+                    last_arrival = 1.5
+                last_auto = self.settings.value('nav_auto_airframe_arrival_last', True)
+                if isinstance(last_auto, str):
+                    last_auto = last_auto.lower() == 'true'
+                last_switch = float(self.settings.value('nav_switch_threshold_last', 1.5))
                 last_smooth = self.settings.value('nav_smooth_navigation_last', True)
                 if isinstance(last_smooth, str):
                     last_smooth = last_smooth.lower() == 'true'
             except Exception:
-                last_arrival = 2.0
-                last_switch = 1.0
+                last_arrival = 1.5
+                last_auto = True
+                last_switch = 1.5
                 last_smooth = True
 
             current_settings = {
+                'auto_airframe_arrival': bool(last_auto),
                 'nav_arrival_threshold': last_arrival,
                 'switch_threshold': last_switch,
                 'smooth_navigation': last_smooth
@@ -3157,7 +3382,9 @@ limitations under the License.
 
             # 保存设置
             try:
-                self.settings.setValue('nav_arrival_threshold_last', settings['nav_arrival_threshold'])
+                self.settings.setValue('nav_auto_airframe_arrival_last', bool(settings.get('auto_airframe_arrival', True)))
+                if float(settings.get('manual_arrival_value', 1.5)) > 0.0:
+                    self.settings.setValue('nav_arrival_threshold_last', float(settings['manual_arrival_value']))
                 self.settings.setValue('nav_switch_threshold_last', settings['switch_threshold'])
                 self.settings.setValue('nav_smooth_navigation_last', settings['smooth_navigation'])
             except Exception:
@@ -3202,9 +3429,14 @@ limitations under the License.
             
             # 构建日志信息
             smooth_status = "启用" if settings['smooth_navigation'] else "禁用"
+            arr_desc = (
+                "机架自适应 (船0.8m / 球1.5m / 豚2.8m / 艇8.0m)"
+                if float(settings['nav_arrival_threshold']) <= 0.0
+                else f"{settings['nav_arrival_threshold']:.2f}m"
+            )
             info_msg = (
                 f"✅ 已下发导航参数 → {len(target_ids)} 艘 USV\n"
-                f"   到达阈值: {settings['nav_arrival_threshold']:.2f}m\n"
+                f"   到达阈值: {arr_desc}\n"
                 f"   切换阈值: {settings['switch_threshold']:.2f}m\n"
                 f"   平滑导航: {smooth_status}"
             )

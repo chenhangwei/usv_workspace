@@ -37,6 +37,7 @@ from common_interfaces.msg import NavigationGoal, NavigationFeedback, Navigation
 
 # 导入 common_utils 工具
 from common_utils import ParamLoader, ParamValidator
+from .rl_policy.hetero_3d import enforce_airframe_turn_kinematics, get_vehicle_spec
 
 
 class UsvControlPx4Node(Node):
@@ -70,11 +71,10 @@ class UsvControlPx4Node(Node):
         )
         
         # 声明额外参数
-        self.declare_parameter('target_reach_threshold', 1.0)
-        # 3D 平台到达判定阈值：水平(XY)与高度(Z)分别判断。
-        # 默认使用 target_reach_threshold 以尽量保持旧行为。
-        self.declare_parameter('reach_xy_threshold', 1.0)
-        self.declare_parameter('reach_z_threshold', 1.0)
+        self.declare_parameter('target_reach_threshold', 0.8)
+        # 平台到达判定阈值：水平(XY)与高度(Z)分别判断；默认 <=0 表示按机架自动选择自适应阈值
+        self.declare_parameter('reach_xy_threshold', -1.0)
+        self.declare_parameter('reach_z_threshold', -1.0)
         self.declare_parameter('max_velocity', 5.0)
         self.declare_parameter('coordinate_system', 'NED')  # NED 或 ENU
         # 仿真多机世界坐标原点偏移（ENU，米）；实机默认为 0.0
@@ -121,12 +121,11 @@ class UsvControlPx4Node(Node):
         self.spawn_offset_y = float(self.get_parameter('spawn_offset_y').value)
         self.spawn_offset_z = float(self.get_parameter('spawn_offset_z').value)
 
-        # 若用户未显式设置 XY/Z 阈值，则沿用 target_reach_threshold
-        # （launch/yaml 没配时，这两个参数通常为默认 1.0）
+        # 非法数值置为 -1.0 以触发按机架自适应默认阈值
         if not isinstance(self.reach_xy_threshold, (int, float)) or not math.isfinite(self.reach_xy_threshold):
-            self.reach_xy_threshold = float(self.target_reach_threshold)
+            self.reach_xy_threshold = -1.0
         if not isinstance(self.reach_z_threshold, (int, float)) or not math.isfinite(self.reach_z_threshold):
-            self.reach_z_threshold = float(self.target_reach_threshold)
+            self.reach_z_threshold = -1.0
 
         self.platform_mode = str(self.get_parameter('platform_mode').value).strip().lower()
         if self.platform_mode not in ('2d', '3d'):
@@ -136,7 +135,7 @@ class UsvControlPx4Node(Node):
             self.platform_mode = '3d'
 
         self.vehicle_type = str(self.get_parameter('vehicle_type').value).strip().lower()
-        if self.vehicle_type not in ('bionic_airship', 'bionic_dolphin', 'flying_sphere', 'usv', 'usv_diff'):
+        if self.vehicle_type not in ('bionic_airship', 'bionic_dolphin', 'flying_sphere', 'vector_sphere', 'usv', 'usv_diff'):
             self.vehicle_type = 'flying_sphere'
 
         self.nav_mode = str(self.get_parameter('nav_mode').value).strip().lower()
@@ -146,31 +145,39 @@ class UsvControlPx4Node(Node):
         self.rl_z_kp = max(0.05, float(self.get_parameter('rl_z_kp').value))
         self.rl_z_max_vel = max(0.1, float(self.get_parameter('rl_z_max_vel').value))
 
-        # 按机型自动补全默认到点阈值（<=0 或未显式配置时生效）
-        _default_xy_by_type = {
-            'bionic_airship': 4.0,
-            'bionic_dolphin': 1.5,
-            'flying_sphere': 0.8,
-            'usv': float(self.target_reach_threshold),
-            'usv_diff': 0.55,
+        # 按机架尺度与最小转弯半径补全默认到点阈值（<=0 或未显式配置时自动生效）
+        self._default_xy_by_type = {
+            'bionic_airship': 8.0,
+            'bionic_dolphin': 2.8,
+            'flying_sphere': 1.5,
+            'vector_sphere': 1.5,
+            'usv': 0.8,
+            'usv_diff': 0.8,
         }
-        _default_z_by_type = {
-            'bionic_airship': 1.5,
-            'bionic_dolphin': 0.8,
-            'flying_sphere': 0.5,
-            'usv': float(self.target_reach_threshold),
+        self._default_z_by_type = {
+            'bionic_airship': 2.5,
+            'bionic_dolphin': 1.2,
+            'flying_sphere': 0.8,
+            'vector_sphere': 0.8,
+            'usv': 1.0,
             'usv_diff': 1.0,
         }
         if self.reach_xy_threshold <= 0.0:
-            self.reach_xy_threshold = _default_xy_by_type[self.vehicle_type]
+            self.reach_xy_threshold = self._default_xy_by_type[self.vehicle_type]
         if self.reach_z_threshold <= 0.0:
-            self.reach_z_threshold = _default_z_by_type[self.vehicle_type]
+            self.reach_z_threshold = self._default_z_by_type[self.vehicle_type]
+        # 保留原始机架基线（供地面站下发 <=0 恢复机架自适应阈值）
+        self._airframe_default_xy_threshold = float(self._default_xy_by_type[self.vehicle_type])
+        self._airframe_default_z_threshold = float(self._default_z_by_type[self.vehicle_type])
+        self._manual_reach_xy_override = None
+        self._airframe_spec = get_vehicle_spec(self.vehicle_type)
 
         # 按机型补全默认起飞预高度与降落保护高度（ENU, m）
         _default_takeoff_z_by_type = {
             'bionic_airship': 15.0,
             'bionic_dolphin': 6.0,
             'flying_sphere': 2.0,
+            'vector_sphere': 2.0,
             'usv': 0.0,
             'usv_diff': 0.0,
         }
@@ -178,6 +185,7 @@ class UsvControlPx4Node(Node):
             'bionic_airship': 0.5,
             'bionic_dolphin': 0.3,
             'flying_sphere': 0.25,
+            'vector_sphere': 0.25,
             'usv': 0.0,
             'usv_diff': 0.0,
         }
@@ -410,6 +418,12 @@ class UsvControlPx4Node(Node):
             self._manual_arming_bool_callback,
             qos_reliable,
         )
+        self.arrival_thr_sub = self.create_subscription(
+            Float32,
+            'set_nav_arrival_threshold',
+            self._set_arrival_threshold_callback,
+            qos_reliable,
+        )
         self.flight_state_pub = self.create_publisher(
             String,
             'flight_state',
@@ -461,6 +475,8 @@ class UsvControlPx4Node(Node):
         self._flight_target_enu_z = None       # 当前起飞或降落的目标 ENU Z 高度
         self._protection_locked = False        # 降落到位后自动锁桨保护，需手动 Arming 解锁才清除
         self._takeoff_ready = (self.platform_mode == '2d')
+        self._barrel_rolling_active = False    # 仿生海豚当前是否正在执行 360° 横滚一周机动
+        self._barrel_roll_dir = 0              # +1 正向横滚 / -1 反向横滚 / 0 未横滚
         self._last_flight_state_pub_mono = 0.0
 
         # 姿态动作指令状态（roll/pitch，可选 yaw）
@@ -469,7 +485,13 @@ class UsvControlPx4Node(Node):
         self._att_cmd_pitch = 0.0
         self._att_cmd_yaw = float('nan')
         self._att_cmd_end_time = None  # rclpy.time.Time | None
+        self._last_offboard_switch_mono = 0.0
 
+        # =====================================================================
+        # 定时器（核心控制环 20Hz + 导航反馈 1Hz + 起降状态同步 5Hz）
+        # =====================================================================
+        self.timer = self.create_timer(1.0 / self.publish_rate, self.publish_setpoint)
+        self.feedback_timer = self.create_timer(1.0, self.publish_nav_feedback)
         self.flight_state_timer = self.create_timer(0.2, self._publish_flight_state)
 
         # =====================================================================
@@ -686,6 +708,7 @@ class UsvControlPx4Node(Node):
         self._flight_lock_ned_xy_yaw = [cur_x, cur_y, cur_yaw]
         self._flight_target_enu_z = target_z
         self._flight_action = 'takeoff'
+        self._takeoff_ramp_enu_z = None
         self._idle_hold_ned = None
         self._ensure_offboard_if_armed()
         self.get_logger().info(f'🛫 开始垂直起飞：Z 爬升至设定预高度 {target_z:.2f}m')
@@ -758,8 +781,54 @@ class UsvControlPx4Node(Node):
         self.get_logger().info(f'🛬 开始垂直降落：Z 下降至设定降落高度 {land_z:.2f}m 后电机自动保护锁止')
         self._publish_flight_state()
 
+    def _effective_reach_thresholds(self):
+        """解析当前生效的目标到达判定阈值 `(xy_thr, z_thr)`（优先级：手动在线覆盖 > Goal 单次携带 > 机架自适应参数）。"""
+        if self._manual_reach_xy_override is not None and self._manual_reach_xy_override > 0.0:
+            xy_thr = float(self._manual_reach_xy_override)
+        elif self._goal_reach_xy_threshold is not None and self._goal_reach_xy_threshold > 0.0:
+            xy_thr = float(self._goal_reach_xy_threshold)
+        else:
+            xy_thr = float(self.reach_xy_threshold)
+
+        if self._goal_reach_z_threshold is not None and self._goal_reach_z_threshold > 0.0:
+            z_thr = float(self._goal_reach_z_threshold)
+        else:
+            z_thr = float(self.reach_z_threshold)
+        return max(0.1, xy_thr), max(0.1, z_thr)
+
+    def _set_arrival_threshold_callback(self, msg: Float32):
+        """接收地面站在运行期动态下发的到达阈值（`>0` 为显式覆盖米数，`<=0` 恢复机架自适应默认阈值）。"""
+        try:
+            val = float(msg.data)
+        except Exception:
+            return
+        if not math.isfinite(val):
+            return
+        if val > 0.0:
+            val = max(0.1, min(val, 50.0))
+            self._manual_reach_xy_override = val
+            self.reach_xy_threshold = val
+            self.target_reach_threshold = val
+            if self._goal_reach_xy_threshold is not None:
+                self._goal_reach_xy_threshold = val
+            self.get_logger().info(
+                f'🎯 已在线更新到达判定阈值: XY={val:.2f}m (机架={self.vehicle_type})'
+            )
+        else:
+            self._manual_reach_xy_override = None
+            self.reach_xy_threshold = float(self._airframe_default_xy_threshold)
+            self.reach_z_threshold = float(self._airframe_default_z_threshold)
+            self.target_reach_threshold = float(self.reach_xy_threshold)
+            self._goal_reach_xy_threshold = None
+            self._goal_reach_z_threshold = None
+            self.get_logger().info(
+                f'🔄 已恢复机架自适应到达判定阈值 ({self.vehicle_type}): '
+                f'XY={self.reach_xy_threshold:.2f}m, Z={self.reach_z_threshold:.2f}m'
+            )
+        self._publish_flight_state()
+
     def _publish_flight_state(self):
-        """定期发布 3D 起降与电机保护锁止状态（供 usv_status_node 与地面站同步）"""
+        """定期发布 3D 起降、电机保护锁止与机架有效到达阈值状态（供 usv_status_node 与地面站同步）"""
         cur_enu_z = self._current_enu_z()
         is_armed = (
             self.vehicle_status is not None
@@ -773,17 +842,33 @@ class UsvControlPx4Node(Node):
             takeoff_ready = bool(is_armed and (not self._protection_locked) and z_ok and self._flight_action != 'land')
             self._takeoff_ready = takeoff_ready
 
+        eff_xy_thr, eff_z_thr = self._effective_reach_thresholds()
         payload = {
+            'vehicle_type': str(self.vehicle_type),
+            'platform_mode': str(self.platform_mode),
             'flight_action': self._flight_action or 'idle',
             'protection_locked': bool(self._protection_locked),
             'takeoff_ready': bool(takeoff_ready),
             'takeoff_altitude': float(self.takeoff_altitude),
             'landing_altitude': float(self.landing_altitude),
+            'reach_xy_threshold': round(float(eff_xy_thr), 3),
+            'reach_z_threshold': round(float(0.0 if self.platform_mode == '2d' else eff_z_thr), 3),
             'current_z': round(float(cur_enu_z), 3) if cur_enu_z is not None else None,
+            'barrel_rolling': bool(self._barrel_rolling_active),
+            'barrel_roll_dir': int(self._barrel_roll_dir) if self._barrel_rolling_active else 0,
         }
         msg = String()
         msg.data = json.dumps(payload, ensure_ascii=False)
         self.flight_state_pub.publish(msg)
+
+    def _set_barrel_rolling_state(self, active: bool, roll_dir: int = 0):
+        """更新仿生海豚实时横滚状态；边沿跳变时立即广播 flight_state 供地面站态势符号零延迟高亮。"""
+        now_active = bool(active)
+        now_dir = int(roll_dir) if now_active else 0
+        if (now_active != self._barrel_rolling_active) or (now_dir != self._barrel_roll_dir):
+            self._barrel_rolling_active = now_active
+            self._barrel_roll_dir = now_dir
+            self._publish_flight_state()
 
     def _execute_vertical_flight_action(self):
         """执行 3D 垂直起飞或垂直降落（20Hz Offboard 定点垂直轨迹）"""
@@ -800,6 +885,12 @@ class UsvControlPx4Node(Node):
 
         lock_x, lock_y, lock_yaw = self._flight_lock_ned_xy_yaw
         now_us = int(self.get_clock().now().nanoseconds / 1000)
+
+        # 若起飞/降落执行中飞控尚未进入 OFFBOARD（如首次切模式正在预热或遇瞬时抖动），低频自动补发切 OFFBOARD
+        if not self.offboard_mode_active:
+            now_mono = time.monotonic()
+            if (now_mono - getattr(self, '_last_offboard_switch_mono', 0.0)) >= 0.45:
+                self._ensure_offboard_if_armed()
 
         if self._flight_action == 'land':
             land_z = float(self._flight_target_enu_z if self._flight_target_enu_z is not None else self.landing_altitude)
@@ -853,6 +944,7 @@ class UsvControlPx4Node(Node):
 
             if abs(cur_enu_z - target_z) <= tol:
                 self._flight_action = None
+                self._takeoff_ramp_enu_z = None
                 self._takeoff_ready = True
                 self._idle_hold_ned = [float(lock_x), float(lock_y), float(ned_final_z), float(lock_yaw)]
                 self.get_logger().info(
@@ -861,6 +953,16 @@ class UsvControlPx4Node(Node):
                 self._publish_flight_state()
                 self._publish_idle_hold_setpoint()
                 return
+
+            # 平滑垂直爬升斜坡（与降落对称），避免一步阶跃大误差导致满推过冲震荡
+            step_dt = 1.0 / max(1.0, float(self.publish_rate))
+            if not hasattr(self, '_takeoff_ramp_enu_z') or self._takeoff_ramp_enu_z is None:
+                self._takeoff_ramp_enu_z = cur_enu_z
+            if self._takeoff_ramp_enu_z < target_z:
+                self._takeoff_ramp_enu_z = min(target_z, self._takeoff_ramp_enu_z + self.vertical_climb_speed * step_dt)
+            else:
+                self._takeoff_ramp_enu_z = max(target_z, self._takeoff_ramp_enu_z - self.vertical_descent_speed * step_dt)
+            ned_ramp_z = self._enu_z_to_ned_z(self._takeoff_ramp_enu_z)
 
             offboard_msg = OffboardControlMode()
             offboard_msg.position = True
@@ -874,7 +976,7 @@ class UsvControlPx4Node(Node):
             sp = TrajectorySetpoint()
             sp.position[0] = float(lock_x)
             sp.position[1] = float(lock_y)
-            sp.position[2] = float(ned_final_z)
+            sp.position[2] = float(ned_ramp_z)
             sp.velocity[0] = float('nan')
             sp.velocity[1] = float('nan')
             sp.velocity[2] = float('nan')
@@ -910,6 +1012,7 @@ class UsvControlPx4Node(Node):
         cmd.source_component = 1
         cmd.from_external = True
         cmd.timestamp = int(self.get_clock().now().nanoseconds / 1000)
+        self._last_offboard_switch_mono = time.monotonic()
         self.command_pub.publish(cmd)
         self.get_logger().info(
             f'🔄 已解锁且收到新导航目标，自动切换至 OFFBOARD (target_system={target_sys})'
@@ -1099,7 +1202,7 @@ class UsvControlPx4Node(Node):
         return math.hypot(dx, dy), dz
 
     def _is_target_reached(self) -> bool:
-        """到达判定：2D 用水平距离；3D 用 XY+Z 双阈值。"""
+        """到达判定：2D 用水平距离；3D 用 XY+Z 双阈值（统一走机架自适应/动态覆盖阈值）。"""
         if not self.target_active or self.current_goal_id is None:
             return False
 
@@ -1107,12 +1210,11 @@ class UsvControlPx4Node(Node):
         if xy_dist is None or z_err is None:
             return False
 
+        xy_thr, z_thr = self._effective_reach_thresholds()
         if self.platform_mode == '2d':
-            return float(xy_dist) < float(self.target_reach_threshold)
+            return float(xy_dist) < xy_thr
 
         # 3D：水平和高度分别收敛
-        xy_thr = float(self._goal_reach_xy_threshold) if self._goal_reach_xy_threshold is not None else float(self.reach_xy_threshold)
-        z_thr = float(self._goal_reach_z_threshold) if self._goal_reach_z_threshold is not None else float(self.reach_z_threshold)
         return (float(xy_dist) < xy_thr) and (abs(float(z_err)) < z_thr)
 
     def _send_nav_feedback(self, distance: float):
@@ -1316,6 +1418,7 @@ class UsvControlPx4Node(Node):
             self.avoidance_position = None
             self.target_active = False
             self._idle_hold_ned = None
+            self._set_barrel_rolling_state(False, 0)
             self.get_logger().info('🗑️ 目标点已清除')
 
     def _publish_idle_hold_setpoint(self):
@@ -1323,7 +1426,7 @@ class UsvControlPx4Node(Node):
         空闲状态持续发布 Offboard 保活与驻留设定值（20Hz）：
         - 保证 PX4 始终收到有效 Offboard 信号，杜绝 `[FCU-EVENT] No offboard signal`
         - 允许地面站随时一键切换 OFFBOARD / 一键解锁
-        - 到达目标或清除目标后平滑驻留在当前锚点（差速船发送零速驻留，3D 载体锁定当前悬停锚点）
+        - 到达目标或清除目标后平滑驻留（2D 差速船发零速驻留；3D 载体先沿当前航向平滑滑行减速，待水平速度收敛后再锁存悬停锚点，彻底杜绝惯性滑过到点圈瞬间被旧锚点反向 180° 急拉回弹）
         """
         if self.current_position is None or not bool(self.current_position.xy_valid):
             return
@@ -1336,17 +1439,28 @@ class UsvControlPx4Node(Node):
         cur_y = float(self.current_position.y)
         cur_z = float(self.current_position.z) if bool(self.current_position.z_valid) else 0.0
         cur_yaw = float(self.current_position.heading) if math.isfinite(float(self.current_position.heading)) else 0.0
-
-        # 未解锁时实时跟随载体真实位置；已解锁进入空闲瞬间锁存悬停锚点防止风流漂移
-        if (not is_armed) or (self._idle_hold_ned is None):
-            hold_z = 0.0 if self.platform_mode == '2d' else cur_z
-            self._idle_hold_ned = [cur_x, cur_y, hold_z, cur_yaw]
+        vx_ned = float(self.current_position.vx) if math.isfinite(float(self.current_position.vx)) else 0.0
+        vy_ned = float(self.current_position.vy) if math.isfinite(float(self.current_position.vy)) else 0.0
+        cur_speed_xy = math.hypot(vx_ned, vy_ned)
 
         now_us = int(self.get_clock().now().nanoseconds / 1000)
         is_2d_rover = (self.vehicle_type in ('usv', 'usv_diff')) or (self.platform_mode == '2d')
 
+        # 3D 载体已解锁刚进入空闲时：若仍在前向滑行（> 0.18 m/s）且尚未锁存静止锚点，
+        # 使用零水平速度 + 当前高度保持平滑刹停，等速度自然衰减到 <= 0.18 m/s 再锁定实时悬停坐标！
+        coasting_decel_3d = (
+            is_armed
+            and (not is_2d_rover)
+            and (self._idle_hold_ned is None)
+            and (cur_speed_xy > 0.18)
+        )
+        if not coasting_decel_3d:
+            if (not is_armed) or (self._idle_hold_ned is None):
+                hold_z = 0.0 if self.platform_mode == '2d' else cur_z
+                self._idle_hold_ned = [cur_x, cur_y, hold_z, cur_yaw]
+
         offboard_msg = OffboardControlMode()
-        if is_2d_rover:
+        if is_2d_rover or coasting_decel_3d:
             offboard_msg.position = False
             offboard_msg.velocity = True
         else:
@@ -1367,6 +1481,15 @@ class UsvControlPx4Node(Node):
             sp.velocity[1] = 0.0
             sp.velocity[2] = 0.0
             sp.yaw = float('nan')
+            sp.yawspeed = 0.0
+        elif coasting_decel_3d:
+            sp.position[0] = float('nan')
+            sp.position[1] = float('nan')
+            sp.position[2] = float('nan')
+            sp.velocity[0] = 0.0
+            sp.velocity[1] = 0.0
+            sp.velocity[2] = 0.0
+            sp.yaw = float(cur_yaw)
             sp.yawspeed = 0.0
         else:
             sp.position[0] = float(self._idle_hold_ned[0])
@@ -1395,16 +1518,19 @@ class UsvControlPx4Node(Node):
         if self._protection_locked:
             self.target_active = False
             self._flight_action = None
+            self._set_barrel_rolling_state(False, 0)
             self._publish_idle_hold_setpoint()
             return
 
         # 3D 垂直起飞 / 降落状态机最高优先级（屏蔽 RL 水平策略输出，保证纯 Z 向垂直动作）
         if self._flight_action in ('takeoff', 'land'):
+            self._set_barrel_rolling_state(False, 0)
             self._execute_vertical_flight_action()
             return
 
         # 如果既没有导航目标也没有姿态动作指令，持续发送空闲驻留设定值保活 Offboard
         if (not self.target_active) and (not self._att_cmd_active):
+            self._set_barrel_rolling_state(False, 0)
             self._publish_idle_hold_setpoint()
             return
 
@@ -1441,26 +1567,53 @@ class UsvControlPx4Node(Node):
             cur_heading_ned = float(self.current_position.heading) if math.isfinite(float(self.current_position.heading)) else 0.0
             v_fwd = float(self._rl_cmd_msg.twist.linear.x)
             omega_enu = float(self._rl_cmd_msg.twist.angular.z)  # FLU/ENU 左转为正
+            rl_frame_id = str(getattr(self._rl_cmd_msg.header, 'frame_id', '') or '').strip()
+            is_rl_3d = rl_frame_id in ('base_link_3d', 'base_link_3d_6dof')
+            is_rl_6dof = (
+                rl_frame_id == 'base_link_3d_6dof'
+                and self.platform_mode == '3d'
+                and self.setpoint6dof_pub is not None
+                and self.vehicle_type not in ('flying_sphere', 'vector_sphere', 'usv', 'usv_diff')
+            )
+
+            # 仅做机架物理动作极值边界安全钳位，保留机载 RL 策略对速度/转向/避让制动的原生控制权
+            if self.platform_mode == '3d' and is_rl_3d:
+                v_fwd = max(float(self._airframe_spec.v_min), min(float(self._airframe_spec.v_max), v_fwd))
+                omega_enu = max(-float(self._airframe_spec.omega_max), min(float(self._airframe_spec.omega_max), omega_enu))
+
             yawspeed_ned = -omega_enu                            # FRD/NED 右转为正
+
+            # 单向推进载体（飞艇/海豚/差速船）不允许负前向速度
+            if self.is_forward_only_vehicle or self.vehicle_type in ('usv', 'usv_diff'):
+                v_fwd = max(0.0, v_fwd)
 
             # 将前向线速度投影到 NED 水平面
             vn = v_fwd * math.cos(cur_heading_ned)
             ve = v_fwd * math.sin(cur_heading_ned)
 
-            # 3D 载体叠加目标高度跟踪速度 vd (NED Down)，2D 差速船 vd=0
+            # 3D 载体垂向速度 vd (NED Down)：
+            # - 若 RL 策略为真 3D 模型 (base_link_3d / base_link_3d_6dof)，直接透传 RL 输出的 linear.z (ENU Up -> NED Down)
+            # - 若为旧 2D 模型兼容模式，回退为目标高度 P 跟踪；2D 差速船 vd=0
             vd = 0.0
             if self.platform_mode == '3d':
-                _, z_err = self._calculate_xy_distance_and_z_error()
-                if z_err is not None and math.isfinite(float(z_err)):
-                    vd = max(-self.rl_z_max_vel, min(self.rl_z_max_vel, self.rl_z_kp * float(z_err)))
+                if is_rl_3d:
+                    vz_enu = float(self._rl_cmd_msg.twist.linear.z)
+                    if math.isfinite(vz_enu):
+                        vz_enu = max(-self.rl_z_max_vel, min(self.rl_z_max_vel, vz_enu))
+                        vd = -vz_enu
+                else:
+                    _, z_err = self._calculate_xy_distance_and_z_error()
+                    if z_err is not None and math.isfinite(float(z_err)):
+                        vd = max(-self.rl_z_max_vel, min(self.rl_z_max_vel, self.rl_z_kp * float(z_err)))
 
+            now_us = int(self.get_clock().now().nanoseconds / 1000)
             offboard_msg = OffboardControlMode()
             offboard_msg.position = False
             offboard_msg.velocity = True
             offboard_msg.acceleration = False
-            offboard_msg.attitude = False
+            offboard_msg.attitude = bool(is_rl_6dof)
             offboard_msg.body_rate = False
-            offboard_msg.timestamp = int(self.get_clock().now().nanoseconds / 1000)
+            offboard_msg.timestamp = now_us
             self.offboard_mode_pub.publish(offboard_msg)
 
             sp = TrajectorySetpoint()
@@ -1474,19 +1627,72 @@ class UsvControlPx4Node(Node):
             sp.acceleration[1] = float('nan')
             sp.acceleration[2] = float('nan')
 
-            if self.vehicle_type in ('usv', 'usv_diff') or self.platform_mode == '2d':
-                # PX4 RoverDifferential 使用 yawspeed 直控偏航角速度
+            if not is_rl_6dof:
+                # PX4 RoverDifferential 与 3D 纯速度/偏航率 RL 载体均使用 yawspeed 直控偏航角速度（yaw=NaN）
                 sp.yaw = float('nan')
                 sp.yawspeed = float(yawspeed_ned)
+                lead_yaw = cur_heading_ned
             else:
-                # PX4 多旋翼 mc_pos_control 需有限 yaw 配合 yawspeed 前馈以获得精确转向响应
+                # 6DoF 仿生海豚同时控制侧倾/仰头四元数，提供有界前瞻偏航角配合 yawspeed
                 dt = 1.0 / max(1.0, float(self.publish_rate))
-                lead_yaw = (cur_heading_ned + yawspeed_ned * max(dt * 4.0, 0.25) + math.pi) % (2.0 * math.pi) - math.pi
+                lead_delta = max(-1.15, min(1.15, yawspeed_ned * max(dt * 4.0, 0.25)))
+                lead_yaw = (cur_heading_ned + lead_delta + math.pi) % (2.0 * math.pi) - math.pi
                 sp.yaw = float(lead_yaw)
                 sp.yawspeed = float(yawspeed_ned)
 
-            sp.timestamp = int(self.get_clock().now().nanoseconds / 1000)
+            sp.timestamp = now_us
             self.setpoint_pub.publish(sp)
+
+            # 若为 6DoF 仿生海豚策略，同步发布 TrajectorySetpoint6dof 承载侧身 (bank_roll)、仰头 (pitch_up) 与 360° 翻滚角速度 (roll_rate)
+            if is_rl_6dof:
+                bank_roll_raw = float(self._rl_cmd_msg.twist.linear.y)   # NaN 表示正在执行连续 360° 翻滚一周
+                pitch_up_raw = float(self._rl_cmd_msg.twist.angular.y)   # >0 表示仰头 nose-up (PX4 FRD +theta 亦为抬头!)
+                roll_rate_raw = float(self._rl_cmd_msg.twist.angular.x)  # rad/s, FLU/FRD 绕 +X 轴同号
+
+                sp6 = TrajectorySetpoint6dof()
+                sp6.timestamp = now_us
+                sp6.position[0] = float('nan')
+                sp6.position[1] = float('nan')
+                sp6.position[2] = float('nan')
+                sp6.velocity[0] = float(vn)
+                sp6.velocity[1] = float(ve)
+                sp6.velocity[2] = float(vd)
+                sp6.acceleration[0] = float('nan')
+                sp6.acceleration[1] = float('nan')
+                sp6.acceleration[2] = float('nan')
+                sp6.jerk[0] = float('nan')
+                sp6.jerk[1] = float('nan')
+                sp6.jerk[2] = float('nan')
+                sp6.angular_velocity[0] = float(roll_rate_raw) if math.isfinite(roll_rate_raw) else 0.0
+                sp6.angular_velocity[1] = 0.0
+                sp6.angular_velocity[2] = float(yawspeed_ned)
+
+                if math.isfinite(bank_roll_raw):
+                    self._set_barrel_rolling_state(False, 0)
+                    # 坐标系符号严格对齐 PX4 FRD（前 +X、右 +Y、下 +Z）：
+                    #   - roll_frd  : 右倾为正 (+X 右手螺旋)，与 RL bank_roll_cmd 同号；
+                    #   - pitch_frd : 绕右翼 +Y 右手螺旋正转 (+Z 转向 +X) 即为【仰头 nose-up > 0】，与 RL pitch_up_cmd 同号！
+                    bank_frd = max(-0.52, min(0.52, 0.75 * float(bank_roll_raw)))
+                    pitch_frd = max(-0.10, min(0.24, 0.60 * float(pitch_up_raw))) if math.isfinite(pitch_up_raw) else 0.0
+                    qx, qy, qz, qw = self._rpy_to_quaternion(bank_frd, pitch_frd, float(lead_yaw))
+                    sp6.quaternion[0] = qx
+                    sp6.quaternion[1] = qy
+                    sp6.quaternion[2] = qz
+                    sp6.quaternion[3] = qw
+                else:
+                    # 连续 360° 翻滚一周模式：quaternion 置 NaN，触发 PX4 AirshipAttitudeControl 无符号翻转横滚角速度跟踪
+                    roll_dir_now = 1 if (math.isfinite(roll_rate_raw) and roll_rate_raw >= 0.0) else -1
+                    self._set_barrel_rolling_state(
+                        math.isfinite(roll_rate_raw) and abs(roll_rate_raw) > 0.05,
+                        roll_dir_now,
+                    )
+                    sp6.quaternion[0] = float('nan')
+                    sp6.quaternion[1] = float('nan')
+                    sp6.quaternion[2] = float('nan')
+                    sp6.quaternion[3] = float('nan')
+                self.setpoint6dof_pub.publish(sp6)
+            else:
+                self._set_barrel_rolling_state(False, 0)
 
             # 发布闭环 final_cmd 供 policy_inference_node 自洽跟踪
             fc_msg = TwistStamped()
@@ -1497,6 +1703,8 @@ class UsvControlPx4Node(Node):
             fc_msg.twist.angular.z = float(omega_enu)
             self.final_cmd_pub.publish(fc_msg)
             return
+
+        self._set_barrel_rolling_state(False, 0)
 
         # 姿态动作“叠加”策略：
         # - 有导航目标：继续按导航目标产生位置 setpoint（允许产生位移），同时叠加 roll/pitch（可选 yaw）
@@ -1574,7 +1782,8 @@ class UsvControlPx4Node(Node):
                 yaw = math.pi / 2.0 - yaw
 
             # 到达阈值内：速度置 0
-            if (xy_dist <= float(self.reach_xy_threshold)) and (z_err <= float(self.reach_z_threshold)):
+            eff_xy_thr, eff_z_thr = self._effective_reach_thresholds()
+            if (xy_dist <= eff_xy_thr) and (self.platform_mode == '2d' or z_err <= eff_z_thr):
                 vx = 0.0
                 vy = 0.0
                 vz = 0.0
@@ -1771,7 +1980,7 @@ class UsvControlPx4Node(Node):
             if math.isfinite(float(self._att_cmd_yaw)):
                 yaw = float(self._att_cmd_yaw)
 
-        if self.platform_mode == '2d' or self.vehicle_type == 'flying_sphere':
+        if self.platform_mode == '2d' or self.vehicle_type in ('flying_sphere', 'vector_sphere'):
             # 2D 平台与飞行球严禁翻滚和俯仰
             roll = 0.0
             pitch = 0.0
@@ -1905,10 +2114,13 @@ class UsvControlPx4Node(Node):
         Returns:
             bool: 是否到达目标点
         """
+        if self.target_active and self.current_goal_id is not None:
+            return self._is_target_reached()
         distance = self.get_distance_to_target()
         if distance < 0:
             return False
-        return distance < self.target_reach_threshold
+        xy_thr, _ = self._effective_reach_thresholds()
+        return distance < xy_thr
 
 
 def main(args=None):

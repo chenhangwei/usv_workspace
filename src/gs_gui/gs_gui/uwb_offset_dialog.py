@@ -58,7 +58,7 @@ class UwbOffsetDialog(QDialog):
         )
         info_label.setWordWrap(True)
         info_label.setStyleSheet(
-            "color: #888; font-size: 11px; padding: 10px; "
+            "color: #888; font-size: 10pt; padding: 10px; "
             "background-color: #2a2a2a; border-radius: 5px;"
         )
         layout.addWidget(info_label)
@@ -68,7 +68,7 @@ class UwbOffsetDialog(QDialog):
         usv_layout = QVBoxLayout(usv_group)
         
         self.usv_combo = QComboBox()
-        self.usv_combo.setStyleSheet("font-size: 12px; padding: 5px;")
+        self.usv_combo.setStyleSheet("font-size: 10pt; padding: 5px;")
         
         # 添加"所有 USV"选项
         self.usv_combo.addItem("📡 所有 USV（全局设置）")

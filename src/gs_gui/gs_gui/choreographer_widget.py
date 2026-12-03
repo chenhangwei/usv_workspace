@@ -224,14 +224,14 @@ class ChoreographerWidget(QWidget):
         # XML 预览
         self.xml_preview = QPlainTextEdit()
         self.xml_preview.setReadOnly(True)
-        self.xml_preview.setFont(QFont("Consolas", 9))
+        self.xml_preview.setFont(QFont("Consolas", 10))
         self._xml_highlighter = XmlHighlighter(self.xml_preview.document())
         preview_tabs.addTab(self.xml_preview, "📄 XML")
 
         # JSON 计划预览
         self.plan_preview = QPlainTextEdit()
         self.plan_preview.setReadOnly(True)
-        self.plan_preview.setFont(QFont("Consolas", 9))
+        self.plan_preview.setFont(QFont("Consolas", 10))
         preview_tabs.addTab(self.plan_preview, "📋 计划")
 
         # 日志

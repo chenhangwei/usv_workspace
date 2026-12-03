@@ -131,7 +131,7 @@ def generate_launch_description():
     vehicle_type_arg = DeclareLaunchArgument(
         'vehicle_type',
         default_value='flying_sphere',
-        description='载具类型：bionic_airship / bionic_dolphin / flying_sphere / usv'
+        description='载具类型：bionic_airship / bionic_dolphin / flying_sphere / vector_sphere / usv'
     )
 
     reach_xy_threshold_arg = DeclareLaunchArgument(
@@ -221,6 +221,11 @@ def generate_launch_description():
         default_value='auto',
         description='RL 会遇类型条件 (auto / none / head_on / crossing / overtaking)'
     )
+    enable_log_collector_arg = DeclareLaunchArgument(
+        'enable_log_collector',
+        default_value='true',
+        description='是否启动异构 2D/3D 导航日志收集节点 (v21 -> ~/usv_logs)'
+    )
     
     # 获取参数
     namespace = LaunchConfiguration('namespace')
@@ -260,6 +265,7 @@ def generate_launch_description():
     rl_publish_rate = LaunchConfiguration('rl_publish_rate')
     rl_cruise_speed = LaunchConfiguration('rl_cruise_speed')
     rl_encounter_type = LaunchConfiguration('rl_encounter_type')
+    enable_log_collector = LaunchConfiguration('enable_log_collector')
     
     # =========================================================================
     # 分组 Domain ID 映射
@@ -656,6 +662,7 @@ def generate_launch_description():
             'usv_diff': 'usv_rl_policy.pt',
             'usv': 'usv_rl_policy.pt',
             'flying_sphere': 'flying_sphere_rl_policy.pt',
+            'vector_sphere': 'flying_sphere_rl_policy.pt',
             'bionic_airship': 'bionic_airship_rl_policy.pt',
             'bionic_dolphin': 'bionic_dolphin_rl_policy.pt',
         }
@@ -699,6 +706,21 @@ def generate_launch_description():
             )
         ]
 
+    log_collector_node = Node(
+        package='usv_control',
+        executable='log_collector',
+        name='log_collector',
+        namespace=namespace,
+        output='screen',
+        parameters=[
+            {
+                'vehicle_type': vehicle_type,
+                'platform_mode': platform_mode,
+            },
+        ],
+        condition=IfCondition(enable_log_collector),
+    )
+
     # =========================================================================
     # 延迟启动控制节点（等待 Agent 连接）
     # =========================================================================
@@ -717,6 +739,7 @@ def generate_launch_description():
             usv_sound_node,
             usv_head_action_node,
             usv_fan_node,
+            log_collector_node,
             OpaqueFunction(function=_build_rl_policy_node),
         ]
     )
@@ -733,6 +756,7 @@ def generate_launch_description():
         vehicle_type_arg,
         reach_xy_threshold_arg,
         reach_z_threshold_arg,
+        enable_log_collector_arg,
         takeoff_altitude_arg,
         landing_altitude_arg,
         use_hardware_drivers_arg,

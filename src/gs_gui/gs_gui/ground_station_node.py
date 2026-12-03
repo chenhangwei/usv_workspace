@@ -29,6 +29,7 @@ from .navigation_handler import NavigationHandler  # 导航处理器
 from .sensor_status_handler import SensorStatusHandler  # 传感器状态处理器
 from .discovery_handler import DiscoveryHandler  # USV 发现处理器
 from .system_command_handler import SystemCommandHandler  # 系统命令处理器
+from .target_yield_manager import TargetOccupancyYieldManager  # 全机架目标点占用临时让位协调器
 
 # 导入线程安全工具
 from common_utils import ThreadSafeDict
@@ -46,7 +47,7 @@ class GroundStationNode(Node):
     DEFAULT_MAX_RETRIES = 3      # 默认最大重试次数 - 增加到3次，给USV更多机会
     INFECTION_CHECK_PERIOD = 2.0 # 传染检查周期(秒)，增加周期减少CPU占用
     NAMESPACE_UPDATE_PERIOD = 2.0 # 命名空间更新周期(秒)，从 5.0 减少到 2.0，加快离线检测
-    CLUSTER_TARGET_PUBLISH_PERIOD = 5 # 集群目标发布周期(秒)，增加周期减少CPU占用
+    CLUSTER_TARGET_PUBLISH_PERIOD = 0.2 # 集群目标发布周期(秒)，200ms 保障到达航点后零滞后衔接下一段圆弧
     MIN_ACK_RATE_FOR_PROCEED = 0.8  # 最小确认率阈值，超过此值可进入下一步
     PREARM_WARNING_EXPIRY = 15.0  # PreArm 报警保留时长（秒）
     
@@ -77,11 +78,11 @@ class GroundStationNode(Node):
         self.declare_parameter('attitude_command_duration', 1.0)
         # 方案A：先导航，再在接近目标时触发一次姿态动作（米）
         self.declare_parameter('attitude_trigger_distance', 1.0)
-        # 导航到达判定阈值（按平台模式 2d/3d）
-        self.declare_parameter('nav_reach_xy_threshold_2d', 1.0)
+        # 导航到达判定阈值（回退参数，优先采用机架专属自适应阈值）
+        self.declare_parameter('nav_reach_xy_threshold_2d', 0.8)
         self.declare_parameter('nav_reach_z_threshold_2d', 0.0)  # 2D 默认不需要 Z
-        self.declare_parameter('nav_reach_xy_threshold_3d', 1.0)
-        self.declare_parameter('nav_reach_z_threshold_3d', 1.0)
+        self.declare_parameter('nav_reach_xy_threshold_3d', 1.5)
+        self.declare_parameter('nav_reach_z_threshold_3d', 0.8)
         self.declare_parameter('area_center_x', 0.0)
         self.declare_parameter('area_center_y', 0.0)
         self.declare_parameter('area_center_z', 0.0)
@@ -93,6 +94,7 @@ class GroundStationNode(Node):
         self.declare_parameter('fence_length', 100.0)
         self.declare_parameter('fence_width', 100.0)
         self.declare_parameter('fence_height', 10.0)
+        self.declare_parameter('enable_target_occupancy_yield', True)
 
         # 初始化子模块
         self.usv_manager = UsvManager(self)
@@ -100,6 +102,7 @@ class GroundStationNode(Node):
         self.command_processor = CommandProcessor(self)
         self.led_infection_handler = LedInfectionHandler(self)
         self.formation_manager = FormationManager(self)
+        self.target_yield_manager = TargetOccupancyYieldManager(self)
         
         # 初始化模块化处理器
         self.navigation_handler = NavigationHandler(self, self.usv_manager, signal)
@@ -254,8 +257,11 @@ class GroundStationNode(Node):
         # 初始化传染机制相关变量 (线程安全)
         self._usv_led_modes = ThreadSafeDict()  # USV LED模式字典
         self._usv_infecting = set()  # 正在传染的USV集合
-        # 维护本地 LED 状态 (线程安全)
+        # 维护本地 LED / 声音 / 颈部 / 解锁指令过渡状态 (线程安全，供主界面态势图实时绘制符号)
         self._usv_current_led_state = ThreadSafeDict() # 维护 USV ID -> {'mode': str, 'color': [r,g,b]} 
+        self._usv_sound_active = ThreadSafeDict()      # USV ID -> bool
+        self._usv_neck_active = ThreadSafeDict()       # USV ID -> bool
+        self._usv_arm_cmd_pending = ThreadSafeDict()   # USV ID -> {'target': 'arm'|'disarm', 'ts': float}
         self._usv_infection_sources = ThreadSafeDict()  # 记录被传染USV的源映射
         # LED传染模式开关（默认关闭）
         self._led_infection_enabled = False
@@ -286,6 +292,10 @@ class GroundStationNode(Node):
         self.infect_check_timer = self.create_timer(self.INFECTION_CHECK_PERIOD, self.check_usv_infect)  # 传染检查定时器
         # 添加高频状态推送定时器，确保 Ready 检查等信息能快速更新到 GUI
         self.state_push_timer = self.create_timer(0.2, self.push_state_updates)  # 200ms = 5Hz
+        self.enable_target_occupancy_yield = bool(
+            self.get_parameter('enable_target_occupancy_yield').value
+        )
+        self.yield_timer = self.create_timer(0.5, self._check_target_occupancy_yield)
         
         # 动态发现定时器（使用 discovery_handler）
         self.discovery_timer = self.create_timer(self._discovery_interval, self._discover_wrapper)
@@ -318,6 +328,7 @@ class GroundStationNode(Node):
     def pause_cluster_task_callback(self):
         """处理来自 GUI 的集群暂停请求。"""
         self.get_logger().info("接收到集群暂停请求")
+        self.target_yield_manager.clear_all()
         self.cluster_controller.pause_cluster_task()
 
     def resume_cluster_task_callback(self):
@@ -331,35 +342,111 @@ class GroundStationNode(Node):
     def stop_cluster_task_callback(self):
         """处理来自 GUI 的集群停止请求。"""
         self.get_logger().info("接收到集群停止请求")
+        self.target_yield_manager.clear_all()
         self.cluster_controller.stop_cluster_task("GUI 手动停止")
 
+    def _check_target_occupancy_yield(self):
+        """周期性巡检目标点被其他空闲/驻留设备占据的情况，并自动触发临时让位与安全回位。"""
+        if not getattr(self, 'enable_target_occupancy_yield', True):
+            return
+        try:
+            self.target_yield_manager.tick(self._now_seconds())
+        except Exception as exc:
+            self.get_logger().debug(f"目标占用让位巡检异常: {exc}")
+
+    # 机架自适应默认目标到达判定阈值表 (XY 米, Z 米)
+    AIRFRAME_ARRIVAL_DEFAULTS = {
+        'bionic_airship': (8.0, 2.5),
+        'airship': (8.0, 2.5),
+        'bionic_dolphin': (2.8, 1.2),
+        'dolphin': (2.8, 1.2),
+        'flying_sphere': (1.5, 0.8),
+        'vector_sphere': (1.5, 0.8),
+        'sphere': (1.5, 0.8),
+        'uav': (1.5, 0.8),
+        'usv_diff': (0.8, 0.0),
+        'usv_boat': (0.8, 0.0),
+        'usv': (0.8, 0.0),
+    }
+
+    def get_airframe_default_arrival_thresholds(self, usv_id: str) -> tuple:
+        """根据指定载具的真实机架类型，返回其推荐自适应目标到达阈值 `(xy_m, z_m)`。"""
+        st = self.usv_states.get(usv_id, {}) or {}
+        vt = str(st.get('vehicle_type') or self._usv_vehicle_type.get(usv_id, '')).strip().lower()
+        pm = str(st.get('platform_mode') or self._usv_platform_mode.get(usv_id, '')).strip().lower()
+        if vt in self.AIRFRAME_ARRIVAL_DEFAULTS:
+            r_xy, r_z = self.AIRFRAME_ARRIVAL_DEFAULTS[vt]
+            return (float(r_xy), 0.0 if pm == '2d' else float(r_z))
+        if pm == '2d':
+            return (float(self.get_parameter('nav_reach_xy_threshold_2d').value), 0.0)
+        return (
+            float(self.get_parameter('nav_reach_xy_threshold_3d').value),
+            float(self.get_parameter('nav_reach_z_threshold_3d').value),
+        )
+
+    def get_effective_arrival_thresholds(self, usv_id: str) -> tuple:
+        """获取指定载具当前生效的目标到达判定阈值 `(xy_m, z_m)`（优先级：手动在线覆盖 > 机载实时配置 > 机架自适应默认）。"""
+        def_xy, def_z = self.get_airframe_default_arrival_thresholds(usv_id)
+        manual_xy = self._nav_arrival_threshold_cache.get(usv_id, None)
+        if manual_xy is not None and float(manual_xy) > 0.0:
+            xy_thr = float(manual_xy)
+        else:
+            cfg_xy = self._usv_reach_xy.get(usv_id, None)
+            xy_thr = float(cfg_xy) if (cfg_xy is not None and float(cfg_xy) > 0.0) else float(def_xy)
+
+        st = self.usv_states.get(usv_id, {}) or {}
+        vt = str(st.get('vehicle_type') or self._usv_vehicle_type.get(usv_id, '')).strip().lower()
+        pm = str(st.get('platform_mode') or self._usv_platform_mode.get(usv_id, '')).strip().lower()
+        if pm == '2d' or vt in ('usv', 'usv_diff', 'usv_boat'):
+            z_thr = 0.0
+        else:
+            cfg_z = self._usv_reach_z.get(usv_id, None)
+            z_thr = float(cfg_z) if (cfg_z is not None and float(cfg_z) > 0.0) else float(def_z)
+        return (max(0.1, float(xy_thr)), max(0.0, float(z_thr)))
+
     def set_nav_arrival_threshold(self, usv_id_list, threshold_m):
-        """设置 USV 导航到达阈值（米）。"""
+        """设置 USV 导航到达阈值（米）。`threshold_m <= 0` 表示恢复各机架自适应默认阈值！"""
         try:
             threshold = float(threshold_m)
         except Exception:
             self.get_logger().warn(f"nav_arrival_threshold 非法: {threshold_m}")
             return False
-        if threshold <= 0.0 or not usv_id_list:
+        if not usv_id_list:
             return False
         sent = 0
         updated_any_state = False
-        for usv_id in usv_id_list:
+        is_reset_auto = (threshold <= 0.0)
+        for raw_id in usv_id_list:
+            usv_id = str(raw_id).lstrip('/')
+            if is_reset_auto:
+                self._nav_arrival_threshold_cache.pop(usv_id, None)
+                def_xy, def_z = self.get_airframe_default_arrival_thresholds(usv_id)
+                self._usv_reach_xy[usv_id] = def_xy
+                self._usv_reach_z[usv_id] = def_z
+                eff_xy = def_xy
+            else:
+                eff_xy = max(0.1, min(threshold, 50.0))
+                self._nav_arrival_threshold_cache[usv_id] = eff_xy
+                self._usv_reach_xy[usv_id] = eff_xy
+
+            # 同步更新当前活跃目标缓存上的阈值圆半径
+            cached_goal = self._usv_nav_target_cache.get(usv_id)
+            if isinstance(cached_goal, dict):
+                cached_goal['reach_xy_threshold'] = float(eff_xy)
+
+            if usv_id in self.usv_states and isinstance(self.usv_states[usv_id], dict):
+                self.usv_states[usv_id]['nav_arrival_threshold'] = float(eff_xy)
+                self.usv_states[usv_id]['reach_xy_threshold'] = float(eff_xy)
+                updated_any_state = True
+
             pub = self.usv_manager.nav_arrival_threshold_pubs.get(usv_id)
             if pub is None:
                 continue
             msg = Float32()
-            msg.data = threshold
+            msg.data = -1.0 if is_reset_auto else float(eff_xy)
             try:
                 self.publish_queue.put((pub, msg))
                 sent += 1
-                self._nav_arrival_threshold_cache[usv_id] = threshold
-                if usv_id in self.usv_states:
-                    try:
-                        self.usv_states[usv_id]['nav_arrival_threshold'] = threshold
-                        updated_any_state = True
-                    except Exception:
-                        pass
             except Exception as e:
                 self.get_logger().warn(f"下发 nav_arrival_threshold 到 {usv_id} 失败: {e}")
         if updated_any_state:
@@ -367,7 +454,7 @@ class GroundStationNode(Node):
                 self.ros_signal.receive_state_list.emit(list(self.usv_states.values()))
             except Exception:
                 pass
-        return sent > 0
+        return sent > 0 or updated_any_state
 
     def set_nav_switch_threshold(self, usv_id_list, threshold_m):
         """设置 USV 导航切换阈值（米）。"""
@@ -702,7 +789,9 @@ class GroundStationNode(Node):
         self, usv_id, x, y, z=0.0, yaw=0.0, use_yaw=False, timeout=300.0,
         roll=0.0, pitch=0.0, maneuver_type=0, maneuver_param=0.0, step=None,
         nav_mode=0, sync_timeout=10.0, arrival_quality_threshold=0.8,
-        is_lookahead=False, task_name=''
+        is_lookahead=False, task_name='',
+        maneuver_trigger_progress=-1.0, maneuver_trigger_after_m=0.0,
+        is_yield_task=False
     ):
         """
         通过话题方式向指定USV发送导航目标点（兼容 3D 阈值与编排/同步/机动参数）
@@ -723,6 +812,10 @@ class GroundStationNode(Node):
             self.get_logger().error(f"未找到USV {usv_id} 的导航目标发布器")
             self.ros_signal.nav_status_update.emit(usv_id, "失败")
             return False
+
+        # 若收到真实任务/人工目标（非预发送、非临时让位任务），立即释放该设备的临时让位状态
+        if (not is_lookahead) and (not is_yield_task) and hasattr(self, 'target_yield_manager'):
+            self.target_yield_manager.cancel_yield_for(usv_id)
         
         # 确定性 Goal ID
         current_step = step if step is not None else getattr(self, 'run_step', 1)
@@ -772,20 +865,18 @@ class GroundStationNode(Node):
 
         goal_msg.maneuver_type = int(maneuver_type)
         goal_msg.maneuver_param = float(maneuver_param)
+        if hasattr(goal_msg, 'maneuver_trigger_progress'):
+            goal_msg.maneuver_trigger_progress = float(maneuver_trigger_progress)
+        if hasattr(goal_msg, 'maneuver_trigger_after_m'):
+            goal_msg.maneuver_trigger_after_m = float(maneuver_trigger_after_m)
         goal_msg.nav_mode = int(nav_mode)
         goal_msg.sync_timeout = float(sync_timeout)
         goal_msg.arrival_quality_threshold = float(arrival_quality_threshold)
         goal_msg.timeout = float(timeout)
 
-        # 按机型/平台模式下发 3D/2D 到达判定阈值（优先用 usv_fleet.yaml 机型专属阈值）
+        # 按机架自适应/在线覆盖下发 3D/2D 到达判定阈值
         try:
-            xy_thr = self._usv_reach_xy.get(usv_id, None)
-            if xy_thr is None or float(xy_thr) <= 0.0:
-                xy_thr = float(self.get_parameter(f'nav_reach_xy_threshold_{pm}').value)
-            z_thr = self._usv_reach_z.get(usv_id, None)
-            if z_thr is None or float(z_thr) <= 0.0:
-                z_thr = float(self.get_parameter(f'nav_reach_z_threshold_{pm}').value)
-
+            xy_thr, z_thr = self.get_effective_arrival_thresholds(usv_id)
             goal_msg.reach_xy_threshold = float(xy_thr)
             goal_msg.reach_z_threshold = float(z_thr)
         except Exception:
@@ -808,15 +899,21 @@ class GroundStationNode(Node):
                 'use_yaw': bool(use_yaw),
                 'maneuver_type': int(maneuver_type),
                 'maneuver_param': float(maneuver_param),
+                'maneuver_trigger_progress': float(maneuver_trigger_progress),
+                'maneuver_trigger_after_m': float(maneuver_trigger_after_m),
                 'nav_mode': int(nav_mode),
                 'sync_timeout': float(sync_timeout),
                 'arrival_quality_threshold': float(arrival_quality_threshold),
+                'reach_xy_threshold': float(goal_msg.reach_xy_threshold),
+                'reach_z_threshold': float(goal_msg.reach_z_threshold),
                 'step': current_step,
                 'timestamp': self.get_clock().now().nanoseconds / 1e9,
                 'paused': False,
                 'reached': False,
+                'is_yield_task': bool(is_yield_task),
             }
-            self.ros_signal.nav_status_update.emit(usv_id, "执行中")
+            if not is_yield_task:
+                self.ros_signal.nav_status_update.emit(usv_id, "执行中")
         
         retry_tag = "(重试) " if is_retry else ""
         lookahead_tag = "📤预发送 " if is_lookahead else "📤 "
@@ -946,6 +1043,18 @@ class GroundStationNode(Node):
                 f"received={msg.goal_id}，忽略此结果"
             )
             return  # 忽略旧目标的结果
+
+        # 隔离型目标占用临时让位/回位完成事件：交由 TargetOccupancyYieldManager 处理，绝不干扰集群步骤确认状态机
+        is_yield_cached = bool(cached and cached.get('is_yield_task', False))
+        _, parsed_step_code = self._parse_goal_id(int(msg.goal_id))
+        if is_yield_cached or parsed_step_code in (99001, 99002):
+            if cached is not None and bool(msg.success):
+                cached['reached'] = True
+            if hasattr(self, 'target_yield_manager'):
+                self.target_yield_manager.on_yield_goal_result(usv_id, msg.goal_id, bool(msg.success))
+            if msg.goal_id in self._goal_to_usv:
+                del self._goal_to_usv[msg.goal_id]
+            return
         
         # 记录日志
         status_icon = "✅" if msg.success else "❌"
@@ -977,6 +1086,8 @@ class GroundStationNode(Node):
         """导航应答回调（收到/接受层，用于停止 step_timeout 重发）。"""
         cached = self._usv_nav_target_cache.get(usv_id)
         if cached and cached.get('goal_id') != msg.goal_id:
+            return
+        if cached and bool(cached.get('is_yield_task', False)):
             return
 
         if cached is not None:
@@ -1554,7 +1665,17 @@ class GroundStationNode(Node):
         try:
             now_sec = self._now_seconds()
             
-            # 遍历所有 USV，实时同步三维目标缓存与异构机型元数据，按需更新 augmented 数据
+            # 遍历所有 USV，实时同步三维目标缓存、异构机架元数据与多功能激活状态，按需更新 augmented 数据
+            cc = getattr(self, 'cluster_controller', None)
+            cc_state = 'idle'
+            excluded_ids = set()
+            if cc is not None:
+                try:
+                    cc_state = str(getattr(cc, '_state', None).value if hasattr(getattr(cc, '_state', None), 'value') else 'idle')
+                    excluded_ids = set(getattr(cc, '_excluded_ids', set()) or set())
+                except Exception:
+                    cc_state = 'idle'
+
             for usv_id in list(self.usv_states.keys()):
                 st = self.usv_states.get(usv_id)
                 if isinstance(st, dict):
@@ -1568,8 +1689,32 @@ class GroundStationNode(Node):
                         st.setdefault('takeoff_altitude', self._usv_default_altitude[usv_id])
                     if usv_id in self._usv_landing_altitude:
                         st['landing_altitude'] = self._usv_landing_altitude[usv_id]
+                    eff_xy, eff_z = self.get_effective_arrival_thresholds(usv_id)
+                    st['reach_xy_threshold'] = eff_xy
+                    st['reach_z_threshold'] = eff_z
+                    st['nav_arrival_threshold'] = eff_xy
                     if usv_id in self._usv_current_led_state:
                         st['led_status'] = self._usv_current_led_state[usv_id]
+                    st['sound_active'] = bool(self._usv_sound_active.get(usv_id, False))
+                    st['neck_active'] = bool(self._usv_neck_active.get(usv_id, False))
+                    st['led_infection_enabled'] = bool(self._led_infection_enabled)
+                    st['led_infected'] = bool(usv_id in self._usv_infecting or usv_id in self._usv_infection_sources)
+                    st['random_run_active'] = bool(self.random_run_enabled)
+                    st['cluster_task_state'] = cc_state
+                    st['excluded_from_cluster'] = bool(usv_id in excluded_ids)
+
+                    # 解锁/加锁指令过渡态自动消解（收到飞控确认或超过 3.5s 自动清除）
+                    pend = self._usv_arm_cmd_pending.get(usv_id)
+                    if isinstance(pend, dict):
+                        target_arm = (pend.get('target') == 'arm')
+                        cur_armed = bool(st.get('armed', False))
+                        if cur_armed == target_arm or (now_sec - float(pend.get('ts', 0.0))) > 3.5:
+                            self._usv_arm_cmd_pending.pop(usv_id, None)
+                            st['arm_cmd_pending'] = None
+                        else:
+                            st['arm_cmd_pending'] = pend.get('target')
+                    else:
+                        st['arm_cmd_pending'] = None
                 # 检查是否需要更新（有新消息、PreArm 警告变化、传感器状态变化）
                 if self._should_update_augmented_state(usv_id, now_sec):
                     self.augment_state_payload(usv_id)

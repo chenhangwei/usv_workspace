@@ -27,6 +27,19 @@ from std_msgs.msg import Bool, Float32, Int8, String
 
 from .action_projection import project_policy_action as project_rl_policy_action
 from .config import ActionBounds
+from .hetero_3d import (
+    ACTION_DIM_3D,
+    ACTION_DIM_DOLPHIN_6D,
+    LoadedHetero3DPolicy,
+    NeighborState3D,
+    build_hetero_3d_observation,
+    compute_virtual_lookahead_3d,
+    encode_roll_trigger_cue,
+    enforce_airframe_turn_kinematics,
+    is_hetero_3d_checkpoint,
+    is_roll_corridor_clear_3d,
+    load_hetero_3d_policy,
+)
 from .multi_agent_types import ENCOUNTER_TYPE_COUNT, ROLE_GIVE_WAY, classify_encounter_role
 from .observation_normalizer import ObservationNormalizer
 from .policies import load_policy
@@ -187,6 +200,13 @@ def _quat_to_yaw(msg: PoseStamped) -> float:
     siny_cosp = 2.0 * (q.w * q.z + q.x * q.y)
     cosy_cosp = 1.0 - 2.0 * (q.y * q.y + q.z * q.z)
     return math.atan2(siny_cosp, cosy_cosp)
+
+
+def _quat_to_roll(msg: PoseStamped) -> float:
+    q = msg.pose.orientation
+    sinr_cosp = 2.0 * (q.w * q.x + q.y * q.z)
+    cosr_cosp = 1.0 - 2.0 * (q.x * q.x + q.y * q.y)
+    return math.atan2(sinr_cosp, cosr_cosp)
 
 
 def _migrate_runtime_normalizer_state(state: dict, new_obs_dim: int) -> dict:
@@ -453,6 +473,13 @@ def _load_runtime_policy(model_path: str, policy_kind: str, device: str):
     if inferred_kind == 'ppo':
         return PpoPolicyRuntime(resolved_model_path, device=device)
     if inferred_kind == 'mappo':
+        try:
+            import torch
+            ckpt = torch.load(resolved_model_path, map_location=device, weights_only=False)
+            if is_hetero_3d_checkpoint(ckpt):
+                return load_hetero_3d_policy(ckpt, device=device)
+        except Exception:
+            pass
         return MappoActorPolicyRuntime(resolved_model_path, device=device)
     raise RuntimeError(f'Unsupported online policy type: {inferred_kind}')
 
@@ -616,14 +643,41 @@ class PolicyInferenceNode(Node):
             self.get_logger().info(f'Action bounds: linear={ab.linear_delta:.3f}, angular={ab.angular_delta:.3f}')
         self.get_logger().info('================================')
 
-        self._max_neighbors = max(1, max_neighbors)
+        self._is_hetero_3d = isinstance(self._policy, LoadedHetero3DPolicy)
+        self._max_neighbors = (
+            int(self._policy.max_neighbors) if self._is_hetero_3d else max(1, max_neighbors)
+        )
         self._publish_rate = float(publish_rate)
         self._action_bounds = ActionBounds()
         if hasattr(self._policy, 'action_bounds'):
             self._action_bounds = getattr(self._policy, 'action_bounds')
         resolved_control_mode = 'pure'
-        if int(getattr(self._policy, 'action_dim', 2)) != 2:
-            raise RuntimeError('Pure RL online inference requires a policy with 2D action output.')
+        actual_action_dim = int(getattr(self._policy, 'action_dim', 2))
+        if self._is_hetero_3d:
+            if actual_action_dim not in (ACTION_DIM_3D, ACTION_DIM_DOLPHIN_6D):
+                raise RuntimeError(
+                    f'3D Hetero RL online inference requires a policy with 3D or 6D action output (got {actual_action_dim}D).'
+                )
+        elif actual_action_dim != 2:
+            raise RuntimeError(
+                f'Pure RL online inference requires a policy with 2D action output (got {actual_action_dim}D).'
+            )
+        self._route_start_z: float = 0.0
+        self._route_goal_z: float = 0.0
+        self._neighbor_states_3d: Dict[str, NeighborState3D] = {}
+        self._relay_neighbor_stamp: float = -math.inf
+        self._direct_peer_subs: Dict[str, list] = {}
+        self._direct_peer_raw: Dict[str, dict] = {}
+        self._last_published_cmd_3d: Tuple[float, ...] = (0.0, 0.0, 0.0)
+        # 路径程序触发的巡航 360° 翻滚一周状态机 (maneuver_type == 2 / MANEUVER_TYPE_ROLL)
+        # 默认按推荐策略：等待飞至航段正中间 (trigger_progress=0.5) 且航向已对准直道 (|he| <= 15°) 后优雅触发！
+        self._barrel_roll_target_rad: float = 0.0
+        self._barrel_roll_accum_rad: float = 0.0
+        self._barrel_roll_prev_angle: Optional[float] = None
+        self._barrel_roll_started: bool = False
+        self._barrel_roll_done: bool = True
+        self._barrel_roll_trigger_progress: float = 0.5
+        self._barrel_roll_trigger_after_m: float = 0.0
         self._rl_control_mode = resolved_control_mode
         self._enable_controller_param = enable_controller_param
         self._controller_node_name = f'{resolved_namespace}/velocity_controller_node'
@@ -644,6 +698,7 @@ class PolicyInferenceNode(Node):
         self._first_neighbor_update_logged = False
         self._no_neighbor_passthrough_logged = False
         self._active_goal_id: Optional[int] = None
+        self._last_finished_goal_id: Optional[int] = None
         self._route_start: Optional[Tuple[float, float]] = None
         self._route_goal: Optional[Tuple[float, float]] = None
         self._raw_route_inputs: dict = {}
@@ -743,7 +798,7 @@ class PolicyInferenceNode(Node):
         self._auto_encounter_candidate: int = -1   # pending switch
         self._auto_encounter_candidate_since: float = 0.0
 
-        if policy_obs_dim is not None:
+        if policy_obs_dim is not None and not self._is_hetero_3d:
             _ego_dim = UsvObservation.ego_feature_size()
             # Check if dimension matches base layout: ego + N*neighbor_dim
             if policy_obs_dim >= _ego_dim and (policy_obs_dim - _ego_dim) % USV_NEIGHBOR_FEATURE_COUNT == 0:
@@ -901,7 +956,27 @@ class PolicyInferenceNode(Node):
             'model_name': os.path.basename(resolved_path),
             'policy_type': policy_type_name,
             'device': device,
+            'vehicle_type': (
+                str(self._policy.spec.vehicle_type)
+                if self._is_hetero_3d and hasattr(self._policy, 'spec')
+                else 'usv_diff'
+            ),
+            'platform_mode': '3d' if self._is_hetero_3d else '2d',
         }
+        if self._is_hetero_3d and hasattr(self._policy, 'spec'):
+            sp = self._policy.spec
+            model_info_dict['action_bounds'] = {
+                'linear': [float(sp.v_min), float(sp.v_max)],
+                'vz': [-float(sp.vz_max), float(sp.vz_max)],
+                'angular': float(sp.omega_max),
+            }
+            model_info_dict['airframe_spec'] = {
+                'radius_xy': float(sp.radius_xy),
+                'radius_z': float(sp.radius_z),
+                'reach_xy': float(sp.reach_xy),
+                'reach_z': float(sp.reach_z),
+                'v_cruise': float(sp.v_cruise),
+            }
         if step_match:
             model_info_dict['checkpoint_step'] = int(step_match.group(1))
         if hasattr(self._policy, 'obs_dim'):
@@ -964,6 +1039,8 @@ class PolicyInferenceNode(Node):
             if self._policy_trace.enabled:
                 self.get_logger().info(f'Policy trace: {self._policy_trace.path}')
         self._publish_timer = self.create_timer(1.0 / max(1.0, self._publish_rate), self._publish_action)
+        # 机载直接对等邻机发现定时器：当 apf_neighbor_relay_node 未启动时也能直接感知同域邻机实现错层避让
+        self._peer_discovery_timer = self.create_timer(1.5, self._discover_direct_peers)
 
     def destroy_node(self):
         trace = getattr(self, '_policy_trace', None)
@@ -1047,17 +1124,25 @@ class PolicyInferenceNode(Node):
             )
             self._first_velocity_logged = True
 
-    def _activate_goal(self, goal_id: int, *, reset_stream_state: bool, nav_mode: Optional[int] = None, target: Optional[Tuple[float, float]] = None, source: str = 'nav_goal'):
-        prev_goal_id = self._active_goal_id
+    def _activate_goal(
+        self,
+        goal_id: int,
+        *,
+        reset_stream_state: bool,
+        nav_mode: Optional[int] = None,
+        target: Optional[Tuple[float, float]] = None,
+        target_z: Optional[float] = None,
+        source: str = 'nav_goal',
+    ):
+        prev_goal_id = self._active_goal_id if self._active_goal_id is not None else self._last_finished_goal_id
         prev_route_goal = self._route_goal
+        prev_route_goal_z = self._route_goal_z
         seamless_pass_through = (
             reset_stream_state
             and prev_goal_id is not None
-            and self._navigation_terminal_reason is None
             and self._pose_msg is not None
             and target is not None
             and int(goal_id) == int(prev_goal_id) + 1
-            and self._navigation_input_status()['reason'] is None
         )
         is_new_goal = goal_id != self._active_goal_id
         self._active_goal_id = goal_id
@@ -1066,13 +1151,15 @@ class PolicyInferenceNode(Node):
             # 同一 goal_id 原地更新目标点（如编队 10Hz 动态跟随）：同步刷新 _route_goal 并保持流连续
             if target is not None:
                 self._route_goal = target
+            if target_z is not None:
+                self._route_goal_z = float(target_z)
             return
 
         if reset_stream_state:
             if seamless_pass_through:
-                # Bridge the 0.1s upstream feedback handover on smooth sequential
-                # waypoint switches so the boat enters the arc seamlessly without
-                # a [0.0, 0.0] inhibited brake spike.
+                # Bridge the upstream feedback handover on sequential waypoint
+                # switches so the vehicle enters the arc immediately on the first
+                # tick without an inhibited [0.0, 0.0] brake spike.
                 own_x = float(self._pose_msg.pose.position.x)
                 own_y = float(self._pose_msg.pose.position.y)
                 own_yaw = _quat_to_yaw(self._pose_msg)
@@ -1107,23 +1194,34 @@ class PolicyInferenceNode(Node):
         # so the reference line matches the true Ground Station XML route chord.
         if target is not None:
             self._route_goal = target
+            if target_z is not None:
+                self._route_goal_z = float(target_z)
+            anchor_tol_xy = (
+                max(3.0, 2.5 * float(self._policy.spec.reach_xy))
+                if self._is_hetero_3d else 3.0
+            )
             if self._pose_msg is not None:
                 own_pos = (
                     float(self._pose_msg.pose.position.x),
                     float(self._pose_msg.pose.position.y),
                 )
+                own_z = float(self._pose_msg.pose.position.z)
                 if (
                     prev_route_goal is not None
                     and prev_goal_id is not None
                     and int(goal_id) == int(prev_goal_id) + 1
-                    and math.hypot(own_pos[0] - prev_route_goal[0], own_pos[1] - prev_route_goal[1]) <= 3.0
+                    and math.hypot(own_pos[0] - prev_route_goal[0], own_pos[1] - prev_route_goal[1]) <= anchor_tol_xy
                     and math.hypot(target[0] - prev_route_goal[0], target[1] - prev_route_goal[1]) > 1.0
                 ):
                     self._route_start = prev_route_goal
+                    self._route_start_z = float(prev_route_goal_z)
                 else:
                     self._route_start = own_pos
+                    self._route_start_z = own_z
             else:
                 self._route_start = None
+                if target_z is not None:
+                    self._route_start_z = float(target_z)
             # Decide once per goal whether the leg needs virtual sub-goals to
             # stay inside the training distribution (long leg, or leg outside
             # the ±9 m training arena).  Fixed per goal → no mid-leg frame jumps.
@@ -1158,6 +1256,7 @@ class PolicyInferenceNode(Node):
 
     def _nav_goal_callback(self, msg: NavigationGoal):
         goal_id = int(getattr(msg, 'goal_id', 0))
+        is_new_goal_id = (goal_id != self._active_goal_id)
         self._navigation_terminal_reason = None
         if goal_id in self._completed_goal_ids:
             self._completed_goal_ids.remove(goal_id)
@@ -1169,8 +1268,38 @@ class PolicyInferenceNode(Node):
                 float(msg.target_pose.pose.position.x),
                 float(msg.target_pose.pose.position.y),
             ),
+            target_z=float(msg.target_pose.pose.position.z),
             source='set_usv_nav_goal',
         )
+        # 路径程序触发巡航翻滚一周 (MANEUVER_TYPE_ROLL = 2)：
+        # 支持 trigger_progress (默认 0.5 = 航段中点 50%) 或 trigger_after_m (>0 按离起点米数)，并配合航向对正门控优雅起滚
+        if is_new_goal_id and self._is_hetero_3d and self._policy.spec.supports_6dof_bank_roll:
+            m_type = int(getattr(msg, 'maneuver_type', 0) or 0)
+            m_param = float(getattr(msg, 'maneuver_param', 0.0) or 0.0)
+            raw_prog = float(getattr(msg, 'maneuver_trigger_progress', -1.0))
+            raw_after_m = float(getattr(msg, 'maneuver_trigger_after_m', 0.0) or 0.0)
+            if m_type == 2:
+                circles = m_param if abs(m_param) > 1e-3 else 1.0
+                trig_prog = max(0.0, min(1.0, raw_prog)) if (math.isfinite(raw_prog) and raw_prog >= 0.0) else 0.5
+                trig_after = max(0.0, raw_after_m) if math.isfinite(raw_after_m) else 0.0
+                self._barrel_roll_target_rad = 2.0 * math.pi * circles
+                self._barrel_roll_accum_rad = 0.0
+                self._barrel_roll_prev_angle = None
+                self._barrel_roll_started = False  # 必须经触发点安全走廊与 RL 联合门控通过后才锁存启动！
+                self._barrel_roll_done = False
+                self._barrel_roll_trigger_progress = trig_prog
+                self._barrel_roll_trigger_after_m = trig_after
+                dir_label = '正向(roll+)' if circles > 0 else '反向(roll-)'
+                loc_label = f'离起点 {trig_after:.1f}m' if trig_after > 1e-3 else f'航段进度 {trig_prog*100:.0f}%'
+                self.get_logger().info(
+                    f'🐬 已装载仿生海豚翻滚机动: goal_id={goal_id}, {dir_label}, 圈数={abs(circles):.2f}, 触发位置={loc_label}'
+                )
+            else:
+                self._barrel_roll_target_rad = 0.0
+                self._barrel_roll_accum_rad = 0.0
+                self._barrel_roll_prev_angle = None
+                self._barrel_roll_started = False
+                self._barrel_roll_done = True
 
     def _record_navigation_input(self, name, stamp):
         now = time.monotonic()
@@ -1247,6 +1376,7 @@ class PolicyInferenceNode(Node):
 
     def _finish_navigation(self, reason):
         if self._active_goal_id is not None:
+            self._last_finished_goal_id = int(self._active_goal_id)
             self._completed_goal_ids.append(self._active_goal_id)
         self._active_goal_id = None
         self._feedback_msg = None
@@ -1345,24 +1475,171 @@ class PolicyInferenceNode(Node):
             return
 
         updated: Dict[str, NeighborState] = {}
+        updated_3d: Dict[str, NeighborState3D] = {}
         for neighbor in msg.neighbors:
             if not neighbor.usv_id or neighbor.usv_id == self._usv_id:
                 continue
-            updated[neighbor.usv_id] = NeighborState(
-                usv_id=str(neighbor.usv_id),
+            uid = str(neighbor.usv_id)
+            updated[uid] = NeighborState(
+                usv_id=uid,
                 x=float(neighbor.x),
                 y=float(neighbor.y),
                 yaw=float(neighbor.yaw),
                 vx=float(neighbor.vx),
                 vy=float(neighbor.vy),
             )
+            # 若本机已从直连 /{uid}/rl_policy/model_info 或 /{uid}/flight_state 拿到邻机真实机架，
+            # 优先使用真实机架覆盖 apf_neighbor_relay_node 中尚未刷新的 usv_fleet.yaml 静态预设（例如防止将 5m 海豚误当成 17.5m 飞艇！）
+            peer_live_vt = str((self._direct_peer_raw.get(uid) or {}).get('vehicle_type', '') or '').strip().lower()
+            relay_vt = str(getattr(neighbor, 'vehicle_type', '') or '').strip().lower()
+            eff_vt = peer_live_vt or relay_vt
+            nb_r = 0.0 if peer_live_vt else float(getattr(neighbor, 'safety_radius', 0.0) or 0.0)
+            updated_3d[uid] = NeighborState3D(
+                agent_id=uid,
+                x=float(neighbor.x),
+                y=float(neighbor.y),
+                z=float(getattr(neighbor, 'z', 0.0) or 0.0),
+                yaw=float(neighbor.yaw),
+                vx=float(neighbor.vx),
+                vy=float(neighbor.vy),
+                vz=float(getattr(neighbor, 'vz', 0.0) or 0.0),
+                vehicle_type=eff_vt,
+                radius_xy=nb_r,
+                radius_z=0.0,
+            )
         self._neighbor_states = updated
+        self._neighbor_states_3d = updated_3d
+        self._relay_neighbor_stamp = time.monotonic()
 
         if not self._first_neighbor_update_logged and updated:
             self.get_logger().info(
                 f'First neighbor update received after {time.monotonic() - self._startup_monotonic:.2f}s with {len(updated)} tracked neighbors.'
             )
             self._first_neighbor_update_logged = True
+
+    def _discover_direct_peers(self):
+        """动态发现同 DDS 域下其他 usv_XX 的位姿/速度与机架信息，作为 apf/neighbors 的无单点故障兜底。"""
+        pattern = re.compile(r'^/(usv_\w+)/local_position/pose_from_gps$')
+        qos_be = QoSProfile(depth=10, reliability=QoSReliabilityPolicy.BEST_EFFORT)
+        qos_tl = QoSProfile(
+            depth=1,
+            reliability=QoSReliabilityPolicy.RELIABLE,
+            durability=QoSDurabilityPolicy.TRANSIENT_LOCAL,
+        )
+        for topic_name, _ in self.get_topic_names_and_types():
+            m = pattern.match(topic_name)
+            if not m:
+                continue
+            uid = m.group(1)
+            if uid == self._usv_id or uid in self._direct_peer_subs:
+                continue
+            self._direct_peer_raw.setdefault(uid, {})
+            subs = [
+                self.create_subscription(
+                    PoseStamped,
+                    f'/{uid}/local_position/pose_from_gps',
+                    lambda msg, peer_id=uid: self._direct_peer_pose_cb(msg, peer_id),
+                    qos_be,
+                ),
+                self.create_subscription(
+                    TwistStamped,
+                    f'/{uid}/local_position/velocity_local',
+                    lambda msg, peer_id=uid: self._direct_peer_vel_cb(msg, peer_id),
+                    qos_be,
+                ),
+                self.create_subscription(
+                    String,
+                    f'/{uid}/rl_policy/model_info',
+                    lambda msg, peer_id=uid: self._direct_peer_model_cb(msg, peer_id),
+                    qos_tl,
+                ),
+                self.create_subscription(
+                    String,
+                    f'/{uid}/flight_state',
+                    lambda msg, peer_id=uid: self._direct_peer_model_cb(msg, peer_id),
+                    QoSProfile(depth=10, reliability=QoSReliabilityPolicy.RELIABLE),
+                ),
+            ]
+            self._direct_peer_subs[uid] = subs
+            self.get_logger().info(f'Direct peer discovery attached to /{uid}/local_position/*')
+
+    def _direct_peer_pose_cb(self, msg: PoseStamped, peer_id: str):
+        now = time.monotonic()
+        rec = self._direct_peer_raw.setdefault(peer_id, {})
+        px = float(msg.pose.position.x)
+        py = float(msg.pose.position.y)
+        pz = float(msg.pose.position.z)
+        yaw = _quat_to_yaw(msg)
+        if 'pose_stamp' in rec and (now - float(rec.get('vel_stamp', -math.inf))) > 1.0:
+            dt = now - float(rec['pose_stamp'])
+            if dt >= 0.05:
+                rec['vx'] = (px - float(rec.get('x', px))) / dt
+                rec['vy'] = (py - float(rec.get('y', py))) / dt
+                rec['vz'] = (pz - float(rec.get('z', pz))) / dt
+        rec['x'] = px
+        rec['y'] = py
+        rec['z'] = pz
+        rec['yaw'] = yaw
+        rec['pose_stamp'] = now
+
+    def _direct_peer_vel_cb(self, msg: TwistStamped, peer_id: str):
+        rec = self._direct_peer_raw.setdefault(peer_id, {})
+        rec['vx'] = float(msg.twist.linear.x)
+        rec['vy'] = float(msg.twist.linear.y)
+        rec['vz'] = float(msg.twist.linear.z)
+        rec['vel_stamp'] = time.monotonic()
+
+    def _direct_peer_model_cb(self, msg: String, peer_id: str):
+        try:
+            data = json.loads(msg.data) if msg and msg.data else {}
+            vt = str(data.get('vehicle_type', '') or '').strip().lower()
+            if vt:
+                rec = self._direct_peer_raw.setdefault(peer_id, {})
+                rec['vehicle_type'] = vt
+        except Exception:
+            pass
+
+    def _refresh_direct_peer_fallback(self):
+        """当 apf/neighbors 超过 1.0s 未送达时，使用机载直连对等状态无缝填充 _neighbor_states(_3d)。"""
+        now = time.monotonic()
+        if (now - self._relay_neighbor_stamp) <= 1.0 and self._neighbor_states:
+            return
+        if not self._direct_peer_raw:
+            return
+        default_vt = (
+            str(self._policy.spec.vehicle_type)
+            if self._is_hetero_3d and hasattr(self._policy, 'spec')
+            else 'usv_diff'
+        )
+        updated_2d: Dict[str, NeighborState] = {}
+        updated_3d: Dict[str, NeighborState3D] = {}
+        for uid, rec in self._direct_peer_raw.items():
+            if uid == self._usv_id:
+                continue
+            p_stamp = float(rec.get('pose_stamp', -math.inf))
+            if (now - p_stamp) > 1.2:
+                continue
+            x = float(rec.get('x', 0.0))
+            y = float(rec.get('y', 0.0))
+            z = float(rec.get('z', 0.0))
+            yaw = float(rec.get('yaw', 0.0))
+            vx = float(rec.get('vx', 0.0))
+            vy = float(rec.get('vy', 0.0))
+            vz = float(rec.get('vz', 0.0))
+            vt = str(rec.get('vehicle_type', '') or default_vt)
+            updated_2d[uid] = NeighborState(usv_id=uid, x=x, y=y, yaw=yaw, vx=vx, vy=vy)
+            updated_3d[uid] = NeighborState3D(
+                agent_id=uid, x=x, y=y, z=z, yaw=yaw,
+                vx=vx, vy=vy, vz=vz, vehicle_type=vt,
+            )
+        if updated_2d or (now - self._relay_neighbor_stamp) > 1.0:
+            self._neighbor_states = updated_2d
+            self._neighbor_states_3d = updated_3d
+            if not self._first_neighbor_update_logged and updated_2d:
+                self.get_logger().info(
+                    f'Direct peer neighbor fallback active with {len(updated_2d)} peers (apf/neighbors relay absent).'
+                )
+                self._first_neighbor_update_logged = True
 
     def _maybe_log_waiting_for_observation(self):
         if self._ready_logged:
@@ -1798,8 +2075,338 @@ class PolicyInferenceNode(Node):
         self._conflict_latched &= seen
         return bool(self._conflict_latched)
 
+    def _publish_hetero_3d_action(self, navigation_status: dict):
+        """3D 异构集群纯 RL 端到端推理分支（飞艇 / 海豚 / 飞行球）。"""
+        if self._pose_msg is None or self._velocity_msg is None or self._route_goal is None:
+            self._publish_navigation_stop({**navigation_status, 'reason': 'observation_missing_3d'})
+            self._maybe_log_waiting_for_observation()
+            return
+
+        if not self._ready_logged:
+            self.get_logger().info(
+                f'3D Hetero RL observation stream ready (vehicle={self._policy.spec.vehicle_type}); '
+                'pure 3D RL policy inference is active.'
+            )
+            self._ready_logged = True
+
+        px = float(self._pose_msg.pose.position.x)
+        py = float(self._pose_msg.pose.position.y)
+        pz = float(self._pose_msg.pose.position.z)
+        yaw = _quat_to_yaw(self._pose_msg)
+        cur_roll = _quat_to_roll(self._pose_msg)
+        vx = float(self._velocity_msg.twist.linear.x)
+        vy = float(self._velocity_msg.twist.linear.y)
+        vz = float(self._velocity_msg.twist.linear.z)
+        omega = float(self._velocity_msg.twist.angular.z)
+
+        start_xy = self._route_start if self._route_start is not None else (px, py)
+        goal_xy = self._route_goal
+        neighbors_3d = list(self._neighbor_states_3d.values())
+        route_start_3d = (float(start_xy[0]), float(start_xy[1]), float(self._route_start_z))
+        route_goal_3d = (float(goal_xy[0]), float(goal_xy[1]), float(self._route_goal_z))
+        is_6d_dolphin = (self._policy.action_dim >= ACTION_DIM_DOLPHIN_6D and self._policy.spec.supports_6dof_bank_roll)
+
+        # 更新路径程序触发的 360° 翻滚一周状态机：
+        # 1) 到达触发点（且未开始翻滚）：向 RL 策略输入候选信号 ±0.50 并联合评估整段翻滚走廊是否无干扰；
+        #    - 无干扰且 RL 决策起滚 -> 锁存 _barrel_roll_started = True；
+        #    - 存在邻机/边界干扰或 RL 判定放弃 -> 立即放弃本航段翻滚 (_barrel_roll_done = True)，优先安全避让！
+        # 2) 一旦 _barrel_roll_started == True：翻滚不可中断，持续横滚直至满 360° (2π) 收口归零！
+        roll_trigger_cue = 0.0
+        candidate_eval_this_step = False
+        if is_6d_dolphin and (not self._barrel_roll_done) and abs(self._barrel_roll_target_rad) > 1e-3:
+            if not self._barrel_roll_started:
+                sx_r, sy_r = float(start_xy[0]), float(start_xy[1])
+                gx_r, gy_r = float(goal_xy[0]), float(goal_xy[1])
+                leg_dx, leg_dy = gx_r - sx_r, gy_r - sy_r
+                leg_len_xy = math.hypot(leg_dx, leg_dy)
+                dist_to_goal_xy = math.hypot(gx_r - px, gy_r - py)
+                along_m = (
+                    max(0.0, ((px - sx_r) * leg_dx + (py - sy_r) * leg_dy) / leg_len_xy)
+                    if leg_len_xy > 1e-3 else 0.0
+                )
+                prog_now = (along_m / leg_len_xy) if leg_len_xy > 1e-3 else 1.0
+                pos_ready = (
+                    (along_m >= self._barrel_roll_trigger_after_m)
+                    if self._barrel_roll_trigger_after_m > 1e-3
+                    else (prog_now >= self._barrel_roll_trigger_progress)
+                )
+                goal_bearing_now = math.atan2(gy_r - py, gx_r - px) if dist_to_goal_xy > 1e-3 else yaw
+                he_now_abs = abs(math.atan2(math.sin(goal_bearing_now - yaw), math.cos(goal_bearing_now - yaw)))
+                heading_aligned = (he_now_abs <= math.radians(18.0))
+                at_arrival_mode = (
+                    self._barrel_roll_trigger_progress >= 0.95
+                    and dist_to_goal_xy <= max(1.2 * float(self._policy.spec.reach_xy), 3.0)
+                )
+                # 若已飞过触发点且逼近终点 (< 1.45 * reach_xy) 仍因避障偏航未能对正，说明全程存在避让干扰，果断放弃本段翻滚！
+                past_window_near_goal = (
+                    self._barrel_roll_trigger_progress < 0.95
+                    and pos_ready
+                    and dist_to_goal_xy <= max(4.0, 1.45 * float(self._policy.spec.reach_xy))
+                    and (not heading_aligned)
+                )
+                if past_window_near_goal:
+                    self._barrel_roll_done = True
+                    self._barrel_roll_started = False
+                    self.get_logger().warn(
+                        f'⚠️ 仿生海豚本航段避让偏航直至终点近区 (dist={dist_to_goal_xy:.1f}m, |航向差|={math.degrees(he_now_abs):.1f}°)，'
+                        '主动放弃翻滚动作以确保安全！'
+                    )
+                elif (pos_ready and heading_aligned) or at_arrival_mode:
+                    candidate_eval_this_step = True
+                    roll_trigger_cue = encode_roll_trigger_cue(
+                        roll_target_rad=self._barrel_roll_target_rad,
+                        roll_accum_rad=0.0,
+                        roll_started=False,
+                        roll_done=False,
+                    )
+
+            if self._barrel_roll_started:
+                if self._barrel_roll_prev_angle is not None:
+                    d_phi = math.atan2(
+                        math.sin(cur_roll - self._barrel_roll_prev_angle),
+                        math.cos(cur_roll - self._barrel_roll_prev_angle),
+                    )
+                    self._barrel_roll_accum_rad += d_phi
+                self._barrel_roll_prev_angle = cur_roll
+                rem_rad = self._barrel_roll_target_rad - self._barrel_roll_accum_rad
+                if (self._barrel_roll_target_rad > 0.0 and rem_rad <= 0.08) or (
+                    self._barrel_roll_target_rad < 0.0 and rem_rad >= -0.08
+                ):
+                    self._barrel_roll_done = True
+                    self._barrel_roll_started = False
+                    self._barrel_roll_prev_angle = None
+                    self.get_logger().info(
+                        f'✅ 仿生海豚翻滚一周完成 (goal_id={self._active_goal_id}, '
+                        f'累计={math.degrees(self._barrel_roll_accum_rad):+.1f}°)，恢复常规姿态！'
+                    )
+                else:
+                    roll_trigger_cue = encode_roll_trigger_cue(
+                        roll_target_rad=self._barrel_roll_target_rad,
+                        roll_accum_rad=self._barrel_roll_accum_rad,
+                        roll_started=True,
+                        roll_done=False,
+                    )
+
+        obs_3d = build_hetero_3d_observation(
+            spec=self._policy.spec,
+            pos=(px, py, pz),
+            yaw=yaw,
+            vel_world=(vx, vy, vz),
+            omega=omega,
+            route_start=route_start_3d,
+            route_goal=route_goal_3d,
+            prev_cmd=self._last_published_cmd_3d,
+            neighbors=neighbors_3d,
+            max_neighbors=self._policy.max_neighbors,
+            ego_id=self._usv_id,
+            roll_trigger_cue=roll_trigger_cue,
+        )
+
+        act = self._policy.predict(obs_3d)
+
+        # 处理触发候选帧决策：RL 网络输出 + 三维全走廊无干扰双重确认
+        if candidate_eval_this_step and (not self._barrel_roll_started) and (not self._barrel_roll_done):
+            target_sgn = 1.0 if self._barrel_roll_target_rad > 0.0 else -1.0
+            cand_rrate = float(act[5]) if is_6d_dolphin else 0.0
+            rl_approves_roll = (cand_rrate * target_sgn) >= (0.42 * float(self._policy.spec.max_roll_rate))
+            corridor_clear = is_roll_corridor_clear_3d(
+                spec=self._policy.spec,
+                pos=(px, py, pz),
+                yaw=yaw,
+                vel_world=(vx, vy, vz),
+                route_goal=route_goal_3d,
+                neighbors=neighbors_3d,
+            )
+            if rl_approves_roll and corridor_clear:
+                self._barrel_roll_started = True
+                self._barrel_roll_prev_angle = cur_roll
+                roll_trigger_cue = encode_roll_trigger_cue(
+                    roll_target_rad=self._barrel_roll_target_rad,
+                    roll_accum_rad=0.0,
+                    roll_started=True,
+                    roll_done=False,
+                )
+                obs_3d = build_hetero_3d_observation(
+                    spec=self._policy.spec,
+                    pos=(px, py, pz),
+                    yaw=yaw,
+                    vel_world=(vx, vy, vz),
+                    omega=omega,
+                    route_start=route_start_3d,
+                    route_goal=route_goal_3d,
+                    prev_cmd=self._last_published_cmd_3d,
+                    neighbors=neighbors_3d,
+                    max_neighbors=self._policy.max_neighbors,
+                    ego_id=self._usv_id,
+                    roll_trigger_cue=roll_trigger_cue,
+                )
+                act = self._policy.predict(obs_3d)
+                self.get_logger().info(
+                    f'🌊 仿生海豚确认翻滚走廊无干扰，开始 360° 翻滚 (不可中断): pos=({px:.1f}, {py:.1f}, {pz:.1f}), '
+                    f'min_sep={float(obs_3d[14]):.2f}x, rl_roll_rate={cand_rrate:+.2f} rad/s'
+                )
+            else:
+                self._barrel_roll_done = True
+                self._barrel_roll_started = False
+                self._barrel_roll_prev_angle = None
+                roll_trigger_cue = 0.0
+                obs_3d = build_hetero_3d_observation(
+                    spec=self._policy.spec,
+                    pos=(px, py, pz),
+                    yaw=yaw,
+                    vel_world=(vx, vy, vz),
+                    omega=omega,
+                    route_start=route_start_3d,
+                    route_goal=route_goal_3d,
+                    prev_cmd=self._last_published_cmd_3d,
+                    neighbors=neighbors_3d,
+                    max_neighbors=self._policy.max_neighbors,
+                    ego_id=self._usv_id,
+                    roll_trigger_cue=0.0,
+                )
+                act = self._policy.predict(obs_3d)
+                self.get_logger().warn(
+                    f'🛡️ 仿生海豚到达触发点但检测到翻滚走廊存在干扰 (corridor_clear={corridor_clear}, '
+                    f'min_sep={float(obs_3d[14]):.2f}x, rl_roll_rate={cand_rrate:+.2f} rad/s)，已主动放弃本航段翻滚！'
+                )
+
+        v_fwd = float(act[0])
+        vz_cmd = float(act[1])
+        omega_z = float(act[2])
+        bank_roll_cmd = float(act[3]) if is_6d_dolphin else 0.0
+        pitch_up_cmd = float(act[4]) if is_6d_dolphin else 0.0
+        roll_rate_cmd = float(act[5]) if is_6d_dolphin else 0.0
+        is_barrel_rolling_now = (self._barrel_roll_started and not self._barrel_roll_done)
+        if is_6d_dolphin:
+            if not is_barrel_rolling_now:
+                # 未到达翻滚触发点、已主动放弃或已翻滚一周结束时，强制锁零连续横滚角速度
+                roll_rate_cmd = 0.0
+            else:
+                # 翻滚一旦开始绝不可中途停止！锁定同向最小横滚角速度保底，确保满圈 360° 平滑完成
+                target_sgn = 1.0 if self._barrel_roll_target_rad > 0.0 else -1.0
+                min_locked_rate = 0.62 * float(self._policy.spec.max_roll_rate)
+                if (roll_rate_cmd * target_sgn) < min_locked_rate:
+                    roll_rate_cmd = target_sgn * min_locked_rate
+
+        # 3D 地板安全防擦地平滑门控：当任务航点本身不在地板以下时，禁止错层下潜突破机架安全底高 z_floor
+        z_floor_eff = min(float(self._policy.spec.z_floor), max(0.35, float(self._route_goal_z) - 0.15))
+        floor_band = max(0.65, 0.45 * float(self._policy.spec.radius_z))
+        if pz < z_floor_eff + floor_band and vz_cmd < 0.0:
+            floor_scale = max(0.0, min(1.0, (pz - z_floor_eff) / floor_band))
+            vz_cmd = vz_cmd * floor_scale
+        if pz < z_floor_eff - 0.05:
+            vz_cmd = max(vz_cmd, min(0.35 * float(self._policy.spec.vz_max), 0.60 * (z_floor_eff - pz)))
+
+        # 响应地面站动态巡航速度设置：仅当用户设置大于 0.55 m/s 或显式高于默认 2D 船速 (0.5 m/s) 时缩放，
+        # 防止 2D 无人船 XML 中默认的 <velocity>0.500</velocity> 将 5m 海豚 / 28m 飞艇的巡航速度腰斩
+        speed_scale = 1.0
+        if self._dynamic_cruise_speed is not None and self._policy.spec.v_cruise > 1e-3:
+            dyn_v = float(self._dynamic_cruise_speed)
+            if abs(dyn_v - 0.5) > 0.03:
+                speed_scale = min(1.5, max(0.35, dyn_v / float(self._policy.spec.v_cruise)))
+                v_fwd = float(np.clip(v_fwd * speed_scale, self._policy.spec.v_min, self._policy.spec.v_max))
+
+        # 机架物理体长协调转弯半径硬门控：保证到达航点后转向下一段时维持饱满前飞速度并绕出 ~0.8x 体长圆弧
+        virt_g, cur_dist_xy, _, _, _ = compute_virtual_lookahead_3d(
+            (px, py, pz),
+            (float(start_xy[0]), float(start_xy[1]), float(self._route_start_z)),
+            (float(goal_xy[0]), float(goal_xy[1]), float(self._route_goal_z)),
+            float(self._policy.spec.l_ref),
+        )
+        he_virt = (
+            math.atan2(
+                math.sin(math.atan2(virt_g[1] - py, virt_g[0] - px) - yaw),
+                math.cos(math.atan2(virt_g[1] - py, virt_g[0] - px) - yaw),
+            )
+            if cur_dist_xy > 1e-3
+            else 0.0
+        )
+        eff_spec = (
+            replace(
+                self._policy.spec,
+                v_cruise=float(self._policy.spec.v_cruise) * speed_scale,
+            )
+            if abs(speed_scale - 1.0) > 1e-3
+            else self._policy.spec
+        )
+        v_fwd, omega_z, _ = enforce_airframe_turn_kinematics(
+            eff_spec,
+            v_fwd,
+            omega_z,
+            dist_xy=cur_dist_xy,
+            heading_error=he_virt,
+            actual_speed_xy=math.hypot(vx, vy),
+            min_sep_ratio=float(obs_3d[14]),
+            actual_omega=omega,
+        )
+
+        if not self._first_action_logged:
+            self.get_logger().info(
+                f'Publishing first pure 3D RL action ({self._policy.spec.vehicle_type}): '
+                f'v_fwd={v_fwd:.3f}, vz={vz_cmd:.3f}, omega_z={omega_z:.3f}'
+            )
+            self._first_action_logged = True
+
+        msg = TwistStamped()
+        msg.header.stamp = self.get_clock().now().to_msg()
+        if is_6d_dolphin:
+            # 6D 海豚复合控制信道编码（保持单一高频 TwistStamped 原子同步）：
+            #   linear.x  = v_fwd (m/s, FLU +X)
+            #   linear.y  = bank_roll_cmd (rad, 横滚侧身角；翻滚一周进行中时置 NaN 走纯角速度翻滚)
+            #   linear.z  = vz_cmd (m/s, ENU +Z)
+            #   angular.x = roll_rate_cmd (rad/s, 翻滚一周角速度；非翻滚时为 0.0)
+            #   angular.y = pitch_up_cmd (rad, 侧身转弯协调仰头角 >= 0)
+            #   angular.z = omega_z (rad/s, ENU +Yaw 左转角速度)
+            msg.header.frame_id = 'base_link_3d_6dof'
+            msg.twist.linear.x = v_fwd
+            msg.twist.linear.y = float('nan') if is_barrel_rolling_now else bank_roll_cmd
+            msg.twist.linear.z = vz_cmd
+            msg.twist.angular.x = roll_rate_cmd
+            msg.twist.angular.y = 0.0 if is_barrel_rolling_now else pitch_up_cmd
+            msg.twist.angular.z = omega_z
+            self._last_published_cmd_3d = (v_fwd, vz_cmd, omega_z, bank_roll_cmd, pitch_up_cmd, roll_rate_cmd)
+        else:
+            msg.header.frame_id = 'base_link_3d'
+            msg.twist.linear.x = v_fwd
+            msg.twist.linear.z = vz_cmd
+            msg.twist.angular.z = omega_z
+            self._last_published_cmd_3d = (v_fwd, vz_cmd, omega_z)
+        self._last_published_cmd = (v_fwd, omega_z)
+        self._action_pub.publish(msg)
+
+        if self._policy_trace is not None and self._policy_trace.enabled:
+            dx_g = float(goal_xy[0]) - px
+            dy_g = float(goal_xy[1]) - py
+            dz_g = float(self._route_goal_z) - pz
+            dist_xy = math.hypot(dx_g, dy_g)
+            he_rad = math.atan2(math.sin(math.atan2(dy_g, dx_g) - yaw), math.cos(math.atan2(dy_g, dx_g) - yaw)) if dist_xy > 1e-3 else 0.0
+            trace_item = {
+                'type': 'action_3d',
+                'timestamp': float(msg.header.stamp.sec) + float(msg.header.stamp.nanosec) * 1e-9,
+                'wall_timestamp': time.time(),
+                'vehicle_type': self._policy.spec.vehicle_type,
+                'goal_id': self._active_goal_id,
+                'pos_3d': [round(px, 3), round(py, 3), round(pz, 3)],
+                'vel_3d': [round(vx, 3), round(vy, 3), round(vz, 3)],
+                'yaw_rad': round(float(yaw), 4),
+                'roll_rad': round(float(cur_roll), 4),
+                'route_start_3d': [round(float(start_xy[0]), 3), round(float(start_xy[1]), 3), round(float(self._route_start_z), 3)],
+                'route_goal_3d': [round(float(goal_xy[0]), 3), round(float(goal_xy[1]), 3), round(float(self._route_goal_z), 3)],
+                'distance_xy': round(dist_xy, 3),
+                'dz': round(dz_g, 3),
+                'heading_error_rad': round(he_rad, 4),
+                'min_sep_ratio': round(float(obs_3d[14]), 3),
+                'neighbor_count': len(self._neighbor_states_3d),
+                'actor_action_3d': [round(float(x), 4) for x in act.tolist()],
+                'published_action_3d': [round(float(x), 4) for x in self._last_published_cmd_3d],
+            }
+            if is_6d_dolphin:
+                trace_item['roll_trigger_cue'] = round(float(roll_trigger_cue), 4)
+            self._policy_trace.write(trace_item)
+
     def _publish_action(self):
         self._maybe_enable_controller_param()
+        self._refresh_direct_peer_fallback()
         navigation_status = self._navigation_input_status()
         if navigation_status['reason'] is not None:
             if self._active_goal_id is not None or self._navigation_terminal_reason is not None:
@@ -1809,6 +2416,11 @@ class PolicyInferenceNode(Node):
         if self._navigation_guard_reason is not None:
             self.get_logger().info('Navigation inputs fresh; resuming policy inference')
             self._navigation_guard_reason = None
+
+        if self._is_hetero_3d:
+            self._publish_hetero_3d_action(navigation_status)
+            return
+
         observation = self._build_observation()
         if observation is None:
             self._publish_navigation_stop({**navigation_status, 'reason': 'observation_missing'})
@@ -2163,6 +2775,22 @@ class PolicyInferenceNode(Node):
                 'goal_id': self._active_goal_id,
                 'route_start': self._route_start,
                 'route_goal': self._route_goal,
+                'pos_xy': (
+                    [round(float(self._pose_msg.pose.position.x), 4), round(float(self._pose_msg.pose.position.y), 4)]
+                    if self._pose_msg is not None else None
+                ),
+                'yaw_rad': (
+                    round(float(_yaw_from_quaternion(self._pose_msg.pose.orientation)), 4)
+                    if self._pose_msg is not None else None
+                ),
+                'vel_xy': (
+                    [round(float(self._velocity_msg.twist.linear.x), 4), round(float(self._velocity_msg.twist.linear.y), 4)]
+                    if self._velocity_msg is not None else None
+                ),
+                'omega_actual': (
+                    round(float(self._velocity_msg.twist.angular.z), 4)
+                    if self._velocity_msg is not None else None
+                ),
                 'virtual_goal_active': self._virtual_goal_active,
                 'heading_error_rad': float(observation.heading_error),
                 'cross_track_error': float(observation.cross_track_error),

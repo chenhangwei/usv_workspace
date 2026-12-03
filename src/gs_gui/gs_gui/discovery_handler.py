@@ -331,6 +331,44 @@ class DiscoveryHandler:
                     pass
         if 'takeoff_ready' in data and isinstance(st, dict):
             st['takeoff_ready'] = bool(data['takeoff_ready'])
+        if 'barrel_rolling' in data and isinstance(st, dict):
+            prev_roll = bool(st.get('barrel_rolling', False))
+            now_roll = bool(data.get('barrel_rolling', False))
+            roll_dir = int(data.get('barrel_roll_dir', 0) or 0) if now_roll else 0
+            st['barrel_rolling'] = now_roll
+            st['barrel_roll_dir'] = roll_dir
+            if now_roll != prev_roll:
+                try:
+                    if now_roll:
+                        dir_tag = '+360°' if roll_dir >= 0 else '-360°'
+                        self.ros_signal.nav_status_update.emit(usv_id, f"🌀翻滚中({dir_tag})")
+                    else:
+                        nav_cache = getattr(self.node, '_usv_nav_target_cache', {}).get(usv_id)
+                        if isinstance(nav_cache, dict) and not bool(nav_cache.get('reached', False)):
+                            self.ros_signal.nav_status_update.emit(usv_id, "执行中")
+                except Exception:
+                    pass
+        if 'reach_xy_threshold' in data:
+            try:
+                rxy = float(data['reach_xy_threshold'])
+                if rxy > 0.0:
+                    if hasattr(self.node, '_usv_reach_xy'):
+                        self.node._usv_reach_xy[usv_id] = rxy
+                    if isinstance(st, dict):
+                        st['reach_xy_threshold'] = rxy
+                        st['nav_arrival_threshold'] = rxy
+            except Exception:
+                pass
+        if 'reach_z_threshold' in data:
+            try:
+                rz = float(data['reach_z_threshold'])
+                if rz >= 0.0:
+                    if hasattr(self.node, '_usv_reach_z'):
+                        self.node._usv_reach_z[usv_id] = rz
+                    if isinstance(st, dict):
+                        st['reach_z_threshold'] = rz
+            except Exception:
+                pass
 
     def _flight_state_callback(self, msg: String, usv_id: str):
         """解析 flight_state JSON"""
@@ -351,6 +389,32 @@ class DiscoveryHandler:
                     self.node._usv_vehicle_type[usv_id] = vt
                 if usv_id in self._usv_states:
                     self._usv_states[usv_id]['vehicle_type'] = vt
+                # 动态对齐实际机架的自适应到点阈值与安全半径，覆盖 usv_fleet.yaml 异构预设残留
+                _VT_REACH_DEFAULTS = {
+                    'bionic_airship': (8.0, 2.5, 17.5),
+                    'airship': (8.0, 2.5, 17.5),
+                    'bionic_dolphin': (2.8, 1.2, 3.125),
+                    'dolphin': (2.8, 1.2, 3.125),
+                    'flying_sphere': (1.5, 0.8, 1.125),
+                    'vector_sphere': (1.5, 0.8, 1.125),
+                    'sphere': (1.5, 0.8, 1.125),
+                    'uav': (1.5, 0.8, 1.125),
+                    'usv_diff': (0.8, 1.0, 0.375),
+                    'usv_boat': (0.8, 1.0, 0.375),
+                    'usv': (0.8, 1.0, 0.375),
+                }
+                if vt in _VT_REACH_DEFAULTS:
+                    r_xy, r_z, s_rad = _VT_REACH_DEFAULTS[vt]
+                    manual_ovr = None
+                    if hasattr(self.node, '_nav_arrival_threshold_cache'):
+                        manual_ovr = self.node._nav_arrival_threshold_cache.get(usv_id)
+                    if manual_ovr is None or float(manual_ovr) <= 0.0:
+                        if hasattr(self.node, '_usv_reach_xy'):
+                            self.node._usv_reach_xy[usv_id] = r_xy
+                        if hasattr(self.node, '_usv_reach_z'):
+                            self.node._usv_reach_z[usv_id] = r_z
+                    if hasattr(self.node, '_usv_safety_radius'):
+                        self.node._usv_safety_radius[usv_id] = s_rad
             if pm in ('2d', '3d'):
                 if hasattr(self.node, '_usv_platform_mode'):
                     self.node._usv_platform_mode[usv_id] = pm
@@ -443,6 +507,8 @@ class DiscoveryHandler:
         # 航向和姿态
         state['heading'] = msg.heading
         state['yaw'] = msg.yaw
+        state['roll'] = float(msg.roll)
+        state['pitch'] = float(msg.pitch)
         
         # 电池信息
         state['battery_percentage'] = msg.battery_percentage

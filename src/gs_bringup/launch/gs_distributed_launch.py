@@ -305,6 +305,32 @@ def generate_launch_description():
     # 注意：从 GUI 菜单调用时应设置 launch_gui:=false
     from launch.conditions import IfCondition
     
+    cluster_manager_node_conditional = Node(
+        package='gs_gui',
+        executable='cluster_manager_node',
+        name='cluster_manager_node',
+        output='screen',
+        parameters=[
+            gs_param_file,
+            {
+                'usv_discovery_enabled': True,
+                'usv_discovery_timeout': 10.0,
+                'heartbeat_timeout': 5.0,
+                'status_publish_rate': 2.0,
+                'max_usv_count': 50,
+            },
+        ],
+        condition=IfCondition(launch_gui)
+    )
+
+    apf_neighbor_relay_node_conditional = Node(
+        package='gs_gui',
+        executable='apf_neighbor_relay_node',
+        name='apf_neighbor_relay_node',
+        output='screen',
+        condition=IfCondition(launch_gui)
+    )
+
     ground_station_node_conditional = Node(
         package='gs_gui',
         executable='main_gui_app',
@@ -317,7 +343,11 @@ def generate_launch_description():
         condition=IfCondition(launch_gui)
     )
     
-    launch_items.append(ground_station_node_conditional)
+    launch_items.extend([
+        cluster_manager_node_conditional,
+        apf_neighbor_relay_node_conditional,
+        ground_station_node_conditional,
+    ])
     
     # 添加远程 USV 启动进程
     launch_items.extend(usv_processes)

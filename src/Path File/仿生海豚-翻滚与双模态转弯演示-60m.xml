@@ -1,0 +1,90 @@
+<?xml version="1.0" encoding="utf-8"?>
+<cluster type="formation">
+  <!-- Step 1: 同步就位 -->
+  <step number="1" nav_mode="sync" sync_timeout="120.0" arrival_quality="0.8">
+    <usvs>
+      <usv led="0">
+        <usv_id>usv_02</usv_id>
+        <position>
+          <x>-25.000</x>
+          <y>0.000</y>
+          <z>6.000</z>
+        </position>
+        <yaw mode="auto" />
+        <velocity>
+          <value>1.000</value>
+        </velocity>
+      </usv>
+    </usvs>
+  </step>
+  <!-- Step 2: 直线巡航 + 航段正中间(50%)正向翻滚一周 (roll正, +360°) -->
+  <step number="2" nav_mode="async">
+    <usvs>
+      <usv led="1">
+        <usv_id>usv_02</usv_id>
+        <position>
+          <x>0.000</x>
+          <y>0.000</y>
+          <z>6.000</z>
+        </position>
+        <maneuver type="roll" circles="1" direction="positive" trigger_progress="0.5" />
+        <yaw mode="auto" />
+        <velocity>
+          <value>1.000</value>
+        </velocity>
+      </usv>
+    </usvs>
+  </step>
+  <!-- Step 3: <90° 缓弯 (~45° 左前) -> 自动采用固定翼式侧身+仰头协调转弯 -->
+  <step number="3" nav_mode="async">
+    <usvs>
+      <usv led="0">
+        <usv_id>usv_02</usv_id>
+        <position>
+          <x>20.000</x>
+          <y>20.000</y>
+          <z>6.000</z>
+        </position>
+        <yaw mode="auto" />
+        <velocity>
+          <value>1.000</value>
+        </velocity>
+      </usv>
+    </usvs>
+  </step>
+  <!-- Step 4: >90° 大角度急弯 (~135° 折返) -> 自动采用差速+矢量尾推动力偏航转向 -->
+  <step number="4" nav_mode="async">
+    <usvs>
+      <usv led="0">
+        <usv_id>usv_02</usv_id>
+        <position>
+          <x>-5.000</x>
+          <y>20.000</y>
+          <z>6.000</z>
+        </position>
+        <yaw mode="auto" />
+        <velocity>
+          <value>1.000</value>
+        </velocity>
+      </usv>
+    </usvs>
+  </step>
+  <!-- Step 5: 巡航返场 + 航段正中间(50%)反向翻滚一周 (roll负, -360°) -->
+  <step number="5" nav_mode="terminal">
+    <usvs>
+      <usv led="2">
+        <usv_id>usv_02</usv_id>
+        <position>
+          <x>-25.000</x>
+          <y>0.000</y>
+          <z>6.000</z>
+        </position>
+        <maneuver type="roll" circles="1" direction="negative" trigger_progress="0.5" />
+        <yaw mode="auto" />
+        <velocity>
+          <value>1.000</value>
+        </velocity>
+      </usv>
+    </usvs>
+  </step>
+</cluster>

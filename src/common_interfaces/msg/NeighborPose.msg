@@ -1,7 +1,11 @@
 string usv_id
 float64 x
 float64 y
+float64 z
 float64 yaw
 float64 vx
 float64 vy
+float64 vz
+string vehicle_type
+float64 safety_radius
 builtin_interfaces/Time stamp

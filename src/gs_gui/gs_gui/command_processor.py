@@ -48,6 +48,8 @@ class CommandProcessor:
                 stop_msg.data = True
                 self.node.usv_manager.stop_navigation_pubs[usv_id].publish(stop_msg)
 
+            if hasattr(self.node, 'target_yield_manager'):
+                self.node.target_yield_manager.cancel_yield_for(usv_id)
             if usv_id in self.node._usv_nav_target_cache:
                 del self.node._usv_nav_target_cache[usv_id]
                 self.node.ros_signal.nav_status_update.emit(usv_id, "已停止")
@@ -126,10 +128,11 @@ class CommandProcessor:
         """
         # 如果消息是列表则直接使用，否则创建包含单个元素的列表
         usv_list = msg if isinstance(msg, list) else [msg]
+        updated = False
         # 遍历USV列表
         for ns in usv_list:
             # 提取USV ID
-            usv_id = ns.lstrip('/') if isinstance(ns, str) else ns
+            usv_id = ns.get('namespace', '').lstrip('/') if isinstance(ns, dict) else (ns.lstrip('/') if isinstance(ns, str) else str(ns))
             # 检查USV是否存在对应的模式发布者
             if usv_id in self.node.usv_manager.set_usv_mode_pubs:
                 # 创建模式消息
@@ -137,9 +140,14 @@ class CommandProcessor:
                 mode_msg.data = mode
                 # 将消息添加到发布队列
                 self.node.publish_queue.put((self.node.usv_manager.set_usv_mode_pubs[usv_id], mode_msg))
+                if usv_id in self.node.usv_states and isinstance(self.node.usv_states[usv_id], dict):
+                    self.node.usv_states[usv_id]['mode_cmd_pending'] = mode
+                    updated = True
             else:
                 # 记录警告日志
                 self.node.get_logger().warn(f"无效的命名空间 {usv_id}，跳过")
+        if updated and hasattr(self.node, 'push_state_updates'):
+            self.node.push_state_updates()
 
     def set_arming_callback(self, msg):
         """
@@ -206,18 +214,25 @@ class CommandProcessor:
                 self.node.get_logger().warn(f"⚠️  {usv_id}: USV离线，跳过 {arming_state} 命令")
                 continue
             
-            # 创建武装状态消息并发送
-            if arming_state == "arm" and usv_id in self.node.usv_states:
-                self.node.usv_states[usv_id]['protection_locked'] = False
+            # 创建武装状态消息并发送，同步写入即时过渡状态供主界面小锁符号立即响应
+            if usv_id in self.node.usv_states and isinstance(self.node.usv_states[usv_id], dict):
+                if arming_state == "arm":
+                    self.node.usv_states[usv_id]['protection_locked'] = False
+                self.node.usv_states[usv_id]['arm_cmd_pending'] = arming_state
+            if hasattr(self.node, '_usv_arm_cmd_pending'):
+                now_s = self.node._now_seconds() if hasattr(self.node, '_now_seconds') else 0.0
+                self.node._usv_arm_cmd_pending[usv_id] = {'target': arming_state, 'ts': now_s}
             arming_msg = String()
             arming_msg.data = arming_state
             self.node.publish_queue.put((self.node.usv_manager.set_usv_arming_pubs[usv_id], arming_msg))
             sent_count += 1
             self.node.get_logger().info(f"✓ {usv_id}: 发送 {arming_state} 命令")
         
-        # 输出统计信息
+        # 输出统计信息并立即刷新 GUI 态势符号
         if sent_count > 0:
             self.node.get_logger().info(f"📤 {arming_state} 命令已发送至 {sent_count} 艘在线USV")
+            if hasattr(self.node, 'push_state_updates'):
+                self.node.push_state_updates()
         if offline_count > 0:
             self.node.get_logger().warn(f"⚠️  跳过 {offline_count} 艘离线USV")
         if invalid_count > 0:
@@ -229,7 +244,7 @@ class CommandProcessor:
         vt = str(st.get('vehicle_type') or self.node._usv_vehicle_type.get(usv_id, '')).strip().lower()
         if vt in ('usv', 'usv_diff', 'usv_boat', 'boat', 'diff_boat', 'rover_differential'):
             return False
-        if vt in ('flying_sphere', 'bionic_dolphin', 'bionic_airship', 'sphere', 'dolphin', 'airship', 'uav'):
+        if vt in ('flying_sphere', 'vector_sphere', 'bionic_dolphin', 'bionic_airship', 'sphere', 'dolphin', 'airship', 'uav'):
             return True
         pm = str(st.get('platform_mode') or self.node._usv_platform_mode.get(usv_id, '3d')).strip().lower()
         return pm != '2d'
@@ -282,10 +297,15 @@ class CommandProcessor:
             sent_3d.append(usv_id)
 
         if sent_3d:
+            for uid in sent_3d:
+                if uid in self.node.usv_states and isinstance(self.node.usv_states[uid], dict):
+                    self.node.usv_states[uid]['flight_action'] = 'takeoff'
             alt_desc = f"{req_alt:.2f}m" if req_alt > 0.0 else "机型默认预高度"
             info = f"🛫 已向 {', '.join(sent_3d)} 下发垂直起飞指令（目标高度: {alt_desc}）"
             self.node.get_logger().info(info)
             self.node.ros_signal.node_info.emit(info)
+            if hasattr(self.node, 'push_state_updates'):
+                self.node.push_state_updates()
         if skipped_2d:
             self.node.get_logger().info(f"ℹ️ 跳过 2D 水面船（无需起飞）: {', '.join(skipped_2d)}")
         if blocked_locked:
@@ -336,10 +356,15 @@ class CommandProcessor:
             sent_3d.append(usv_id)
 
         if sent_3d:
+            for uid in sent_3d:
+                if uid in self.node.usv_states and isinstance(self.node.usv_states[uid], dict):
+                    self.node.usv_states[uid]['flight_action'] = 'land'
             alt_desc = f"{req_land_alt:.2f}m" if req_land_alt >= 0.0 else "机型默认降落高度"
             info = f"🛬 已向 {', '.join(sent_3d)} 下发垂直降落指令（降落锁桨高度: {alt_desc}，到位后电机自动保护锁止，需手动解锁恢复）"
             self.node.get_logger().info(info)
             self.node.ros_signal.node_info.emit(info)
+            if hasattr(self.node, 'push_state_updates'):
+                self.node.push_state_updates()
         if skipped_2d:
             self.node.get_logger().info(f"ℹ️ 跳过 2D 水面船（无需垂直降落）: {', '.join(skipped_2d)}")
 
@@ -457,21 +482,27 @@ class CommandProcessor:
                         except queue.Full:
                             self.node.get_logger().warn('发布队列已满，无法发送 LED 命令')
                     if command_type == 'sound' and usv_id in self.node.usv_manager.sound_pubs:
+                        if hasattr(self.node, '_usv_sound_active'):
+                            self.node._usv_sound_active[usv_id] = ('stop' not in msg.lower())
                         try:
                             self.node.publish_queue.put_nowait((self.node.usv_manager.sound_pubs[usv_id], command_str))
                             sent_count += 1
                         except queue.Full:
                             self.node.get_logger().warn('发布队列已满，无法发送声音命令')
                     if command_type == 'action' and usv_id in self.node.usv_manager.action_pubs:
+                        if hasattr(self.node, '_usv_neck_active'):
+                            self.node._usv_neck_active[usv_id] = ('stop' not in msg.lower())
                         try:
                             self.node.publish_queue.put_nowait((self.node.usv_manager.action_pubs[usv_id], command_str))
                             sent_count += 1
                         except queue.Full:
                             self.node.get_logger().warn('发布队列已满，无法发送动作命令')
                 
-                # 记录发送统计
+                # 记录发送统计并立即刷新态势符号
                 if sent_count > 0:
                     self.node.get_logger().info(f"✓ 命令已发送至 {sent_count} 艘在线USV")
+                    if hasattr(self.node, 'push_state_updates'):
+                        self.node.push_state_updates()
                 if skipped_count > 0:
                     self.node.get_logger().warn(f"⚠️  跳过 {skipped_count} 艘离线USV")
 

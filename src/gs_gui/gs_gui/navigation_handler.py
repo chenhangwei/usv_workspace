@@ -40,9 +40,9 @@ class NavigationHandler:
         self._usv_nav_target_cache = ThreadSafeDict()  # 导航目标缓存
         self._send_locks = ThreadSafeDict()  # 发送锁
         
-        # 安全范围参数
-        self.MAX_DISTANCE = 500.0  # 最大水平距离 500m
-        self.MAX_ALTITUDE = 10.0   # 最大高度 10m
+        # 安全范围参数（适配 3D 巨型飞艇巡航高度与大空域集群编队）
+        self.MAX_DISTANCE = 1000.0  # 最大水平距离 1000m
+        self.MAX_ALTITUDE = 200.0   # 最大高度 200m
 
     @property
     def nav_target_cache(self) -> ThreadSafeDict:

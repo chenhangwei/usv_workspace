@@ -32,7 +32,7 @@ def generate_launch_description():
         DeclareLaunchArgument(
             'vehicle_type',
             default_value='usv_diff',
-            description='载具类型: usv_diff | flying_sphere | bionic_airship | bionic_dolphin',
+            description='载具类型: usv_diff | flying_sphere | vector_sphere | bionic_airship | bionic_dolphin',
         ),
         DeclareLaunchArgument(
             'rl_model',
@@ -57,6 +57,9 @@ def generate_launch_description():
         DeclareLaunchArgument('headless', default_value='__auto__', description='Gazebo 无头模式 (true/false)'),
         DeclareLaunchArgument('gui', default_value='__auto__', description='是否显示 Gazebo GUI (true/false)'),
         DeclareLaunchArgument('gz_world', default_value='default', description='Gazebo 世界名称'),
+        DeclareLaunchArgument('wind_x', default_value='0.0', description='Gazebo 环境风速 ENU X (m/s)'),
+        DeclareLaunchArgument('wind_y', default_value='0.0', description='Gazebo 环境风速 ENU Y (m/s)'),
+        DeclareLaunchArgument('wind_z', default_value='0.0', description='Gazebo 环境风速 ENU Z (m/s)'),
         DeclareLaunchArgument('start_agent', default_value='__auto__', description='是否启动 MicroXRCEAgent (__auto__ 自动检测复用)'),
         DeclareLaunchArgument('standalone_world', default_value='__auto__', description='是否附着已有 Gazebo (__auto__ 自动检测)'),
     ]

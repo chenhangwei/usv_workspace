@@ -36,7 +36,7 @@ class GeofenceDialog(QDialog):
         # 启用开关
         self.enable_checkbox = QCheckBox("启用电子围栏监控")
         self.enable_checkbox.setChecked(self.current_enabled)
-        self.enable_checkbox.setStyleSheet("font-weight: bold; font-size: 14px;")
+        self.enable_checkbox.setStyleSheet("font-weight: bold; font-size: 10pt;")
         layout.addWidget(self.enable_checkbox)
         
         # 边界设置

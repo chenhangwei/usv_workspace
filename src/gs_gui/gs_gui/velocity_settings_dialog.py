@@ -64,7 +64,7 @@ class VelocitySettingsDialog(QDialog):
         )
         info_label.setWordWrap(True)
         _info_color = '#AAAAAA' if is_dark_theme() else '#666666'
-        info_label.setStyleSheet(f"color: {_info_color}; margin-bottom: 10px; font-size: 12px;")
+        info_label.setStyleSheet(f"color: {_info_color}; margin-bottom: 10px; font-size: 10pt;")
         layout.addWidget(info_label)
         
         # ==================== 选项卡 ====================
@@ -151,7 +151,7 @@ class VelocitySettingsDialog(QDialog):
         )
         tip_label.setWordWrap(True)
         _tip_color = '#88CCFF' if is_dark_theme() else '#0078d7'
-        tip_label.setStyleSheet(f"color: {_tip_color}; font-size: 11px;")
+        tip_label.setStyleSheet(f"color: {_tip_color}; font-size: 10pt;")
         tip_layout.addWidget(tip_label)
         
         layout.addWidget(tip_frame)

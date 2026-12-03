@@ -283,7 +283,7 @@ class MissionQueueWidget(QWidget):
                     background: #1e1e1e;
                     border: 1px solid #444;
                     color: #ddd;
-                    font-size: 12px;
+                    font-size: 10pt;
                     alternate-background-color: #252525;
                 }
                 QTreeWidget::item {
@@ -302,7 +302,7 @@ class MissionQueueWidget(QWidget):
                     color: #aaa;
                     border: 1px solid #444;
                     padding: 3px 4px;
-                    font-size: 11px;
+                    font-size: 10pt;
                     font-weight: bold;
                 }
             """
@@ -312,7 +312,7 @@ class MissionQueueWidget(QWidget):
                     background: #ffffff;
                     border: 1px solid #d0d0d0;
                     color: #333;
-                    font-size: 12px;
+                    font-size: 10pt;
                     alternate-background-color: #f9f9f9;
                 }
                 QTreeWidget::item {
@@ -331,7 +331,7 @@ class MissionQueueWidget(QWidget):
                     color: #333;
                     border: 1px solid #d0d0d0;
                     padding: 3px 4px;
-                    font-size: 11px;
+                    font-size: 10pt;
                     font-weight: bold;
                 }
             """
@@ -345,7 +345,7 @@ class MissionQueueWidget(QWidget):
                     border: 1px solid #444;
                     border-radius: 4px;
                     padding: 4px;
-                    font-size: 12px;
+                    font-size: 10pt;
                     font-weight: bold;
                 }
             """
@@ -357,7 +357,7 @@ class MissionQueueWidget(QWidget):
                     border: 1px solid #d0d0d0;
                     border-radius: 4px;
                     padding: 4px;
-                    font-size: 12px;
+                    font-size: 10pt;
                     font-weight: bold;
                 }
             """
@@ -371,7 +371,7 @@ class MissionQueueWidget(QWidget):
                     color: #fff;
                     border-radius: 3px;
                     padding: 4px 8px;
-                    font-size: 14px;
+                    font-size: 10pt;
                     font-weight: bold;
                 }
                 QPushButton:hover { background: #444; color: #fff; }
@@ -386,7 +386,7 @@ class MissionQueueWidget(QWidget):
                     color: #333;
                     border-radius: 3px;
                     padding: 4px 8px;
-                    font-size: 14px;
+                    font-size: 10pt;
                     font-weight: bold;
                 }
                 QPushButton:hover { background: #e6f7ff; color: #0078d7; }

@@ -20,7 +20,7 @@ def generate_launch_description():
         DeclareLaunchArgument(
             'vehicle_type',
             default_value='usv_diff',
-            description='载具类型: usv_diff | flying_sphere | bionic_airship | bionic_dolphin',
+            description='载具类型: usv_diff | flying_sphere | vector_sphere | bionic_airship | bionic_dolphin',
         ),
         DeclareLaunchArgument('nav_mode', default_value='position', description="导航模式 (默认 'position'，可改 'rl')"),
         DeclareLaunchArgument('rl_model', default_value='__auto__', description='RL 模型路径或文件名'),

@@ -169,6 +169,8 @@ class ClusterTaskManager:
                 use_yaw_val = False
                 maneuver_type = 0
                 maneuver_param = 0.0
+                maneuver_trigger_progress = -1.0
+                maneuver_trigger_after_m = 0.0
 
                 maneuver_node = usv.find("maneuver")
                 if maneuver_node is not None:
@@ -181,12 +183,43 @@ class ClusterTaskManager:
                         if circles_attr:
                             try:
                                 maneuver_param = float(circles_attr)
-                                if direction_attr.lower() in ["ccw", "counter_clockwise", "anticlockwise", "left"]:
+                                if direction_attr.lower() in ["ccw", "counter_clockwise", "anticlockwise", "left", "neg", "negative", "-"]:
                                     maneuver_param = -abs(maneuver_param)
                                 else:
                                     maneuver_param = abs(maneuver_param)
                             except ValueError:
                                 pass
+                    elif m_type in ["roll", "barrel_roll", "flip_roll"]:
+                        maneuver_type = 2
+                        circles_attr = maneuver_node.get("circles", "1.0")
+                        direction_attr = maneuver_node.get("direction", "positive")
+                        try:
+                            circles_val = float(circles_attr) if circles_attr else 1.0
+                            if abs(circles_val) < 1e-3:
+                                circles_val = 1.0
+                            if direction_attr.lower() in ["ccw", "counter_clockwise", "anticlockwise", "left", "neg", "negative", "-"]:
+                                maneuver_param = -abs(circles_val)
+                            elif direction_attr.lower() in ["cw", "clockwise", "right", "pos", "positive", "+"]:
+                                maneuver_param = abs(circles_val)
+                            else:
+                                maneuver_param = circles_val
+                        except ValueError:
+                            maneuver_param = 1.0
+                        # 解析航段内翻滚触发位置（默认 0.5 = 航段正中间 50% 路程处且航向对正后触发）
+                        prog_attr = maneuver_node.get("trigger_progress") or maneuver_node.get("at_progress")
+                        after_m_attr = maneuver_node.get("trigger_after_m") or maneuver_node.get("after_m")
+                        if prog_attr is not None and str(prog_attr).strip() != "":
+                            try:
+                                maneuver_trigger_progress = max(0.0, min(1.0, float(prog_attr)))
+                            except ValueError:
+                                maneuver_trigger_progress = 0.5
+                        else:
+                            maneuver_trigger_progress = 0.5
+                        if after_m_attr is not None and str(after_m_attr).strip() != "":
+                            try:
+                                maneuver_trigger_after_m = max(0.0, float(after_m_attr))
+                            except ValueError:
+                                maneuver_trigger_after_m = 0.0
 
                 yaw_node = usv.find("yaw")
                 if yaw_node is not None and maneuver_type == 0:
@@ -226,6 +259,8 @@ class ClusterTaskManager:
                     "use_yaw": use_yaw_val,
                     "maneuver_type": maneuver_type,
                     "maneuver_param": maneuver_param,
+                    "maneuver_trigger_progress": maneuver_trigger_progress,
+                    "maneuver_trigger_after_m": maneuver_trigger_after_m,
                     "velocity": float(velocity_elem.text) if velocity_elem is not None and velocity_elem.text is not None else 0.0,
                     "step": step_number,
                     "sync": sync_val,
@@ -377,6 +412,8 @@ class ClusterTaskManager:
                             use_yaw_val = False
                             maneuver_type = 0
                             maneuver_param = 0.0
+                            maneuver_trigger_progress = -1.0
+                            maneuver_trigger_after_m = 0.0
                             
                             # 1. Parse <maneuver> tag (Preferred for actions)
                             maneuver_node = usv.find("maneuver")
@@ -393,12 +430,43 @@ class ClusterTaskManager:
                                         try:
                                             maneuver_param = float(circles_attr)
                                             # If logic requires counter-clockwise, negate the param (assuming positive is CW)
-                                            if direction_attr.lower() in ["ccw", "counter_clockwise", "anticlockwise", "left"]:
+                                            if direction_attr.lower() in ["ccw", "counter_clockwise", "anticlockwise", "left", "neg", "negative", "-"]:
                                                 maneuver_param = -abs(maneuver_param)
                                             else:
                                                 maneuver_param = abs(maneuver_param)
                                         except ValueError:
                                             self.append_warning(f"Step {step_number} USV {usv_id_elem.text}: circles value '{circles_attr}' invalid")
+                                elif m_type in ["roll", "barrel_roll", "flip_roll"]:
+                                    maneuver_type = 2 # ROLL (360-deg barrel roll while cruising)
+                                    circles_attr = maneuver_node.get("circles", "1.0")
+                                    direction_attr = maneuver_node.get("direction", "positive")
+                                    try:
+                                        circles_val = float(circles_attr) if circles_attr else 1.0
+                                        if abs(circles_val) < 1e-3:
+                                            circles_val = 1.0
+                                        if direction_attr.lower() in ["ccw", "counter_clockwise", "anticlockwise", "left", "neg", "negative", "-"]:
+                                            maneuver_param = -abs(circles_val)
+                                        elif direction_attr.lower() in ["cw", "clockwise", "right", "pos", "positive", "+"]:
+                                            maneuver_param = abs(circles_val)
+                                        else:
+                                            maneuver_param = circles_val
+                                    except ValueError:
+                                        maneuver_param = 1.0
+                                        self.append_warning(f"Step {step_number} USV {usv_id_elem.text}: roll circles value '{circles_attr}' invalid, defaulting to 1.0")
+                                    prog_attr = maneuver_node.get("trigger_progress") or maneuver_node.get("at_progress")
+                                    after_m_attr = maneuver_node.get("trigger_after_m") or maneuver_node.get("after_m")
+                                    if prog_attr is not None and str(prog_attr).strip() != "":
+                                        try:
+                                            maneuver_trigger_progress = max(0.0, min(1.0, float(prog_attr)))
+                                        except ValueError:
+                                            maneuver_trigger_progress = 0.5
+                                    else:
+                                        maneuver_trigger_progress = 0.5
+                                    if after_m_attr is not None and str(after_m_attr).strip() != "":
+                                        try:
+                                            maneuver_trigger_after_m = max(0.0, float(after_m_attr))
+                                        except ValueError:
+                                            maneuver_trigger_after_m = 0.0
 
                             # 2. Parse <yaw> tag (Fallback or Static Heading)
                             # Only parse if no maneuver overrides it, or if maneuver allows parallel yaw setting (usually not for spin)
@@ -447,6 +515,8 @@ class ClusterTaskManager:
                                 "use_yaw": use_yaw_val,
                                 "maneuver_type": maneuver_type,
                                 "maneuver_param": maneuver_param,
+                                "maneuver_trigger_progress": maneuver_trigger_progress,
+                                "maneuver_trigger_after_m": maneuver_trigger_after_m,
                                 "velocity": float(velocity_elem.text) if velocity_elem is not None and velocity_elem.text is not None else 0.0,
                                 "step": step_number,
                                 "sync": sync_val,
