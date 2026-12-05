@@ -255,6 +255,7 @@ class LogCollectorNode(Node):
 
         # ==================== 任务文件句柄 ====================
         self._is_navigating = False
+        self._is_armed_recording = False
         self._is_paused = False
         self._last_goal_time = 0.0
         self._idle_timeout = float(idle_timeout)
@@ -535,7 +536,31 @@ class LogCollectorNode(Node):
             })
         if new_mode:
             self._flight_mode = new_mode
-        self._is_armed = new_armed
+        self._handle_armed_state_transition(new_armed)
+
+    def _handle_armed_state_transition(self, new_armed: bool):
+        """
+        分阶段自动归档：
+        - 解锁 (False -> True) 且未在执行导航任务时：自动开启 `armed_flight` 日志记录起飞/爬升/盘旋全过程；
+        - 上锁 (True -> False) 时：立即封存并压缩当前日志，确保降落收尾不丢数据。
+        """
+        prev_armed = self._is_armed
+        self._is_armed = bool(new_armed)
+        if self._is_armed and not prev_armed:
+            if not self._is_navigating and not self._is_armed_recording:
+                self._is_armed_recording = True
+                self._goal_id = 0
+                self._record_count = 0
+                self._goal_count = 0
+                self._start_new_log(0, 'armed_flight')
+                self.get_logger().info('🟢 检测到解锁，自动开启起飞/盘旋阶段飞行日志 (armed_flight)')
+        elif (not self._is_armed) and prev_armed:
+            if self._is_armed_recording or self._is_navigating:
+                self._is_armed_recording = False
+                self._is_navigating = False
+                self._is_paused = False
+                self.get_logger().info('🔒 检测到上锁，自动封存飞行日志')
+                self._close_current_log()
 
     def _flight_state_callback(self, msg: String):
         try:
@@ -572,7 +597,7 @@ class LogCollectorNode(Node):
             if mode and not self._flight_mode:
                 self._flight_mode = mode
             if 'armed' in data:
-                self._is_armed = bool(data['armed'])
+                self._handle_armed_state_transition(bool(data['armed']))
         except Exception:
             pass
 
@@ -610,6 +635,10 @@ class LogCollectorNode(Node):
             self._is_paused = False
 
         if not self._is_navigating:
+            # 若此前处于解锁起飞/盘旋记录态，先封存 armed_flight 日志，再独立开启正式任务日志（互不污染评分）
+            if self._is_armed_recording:
+                self._is_armed_recording = False
+                self._close_current_log()
             self._is_navigating = True
             self._is_paused = False
             self._record_count = 0
@@ -792,8 +821,14 @@ class LogCollectorNode(Node):
                         f'⏹️ 空闲 {idle_time:.1f}s 自动封存导航日志 ({self._record_count} 条, {self._goal_count} 个航点)'
                     )
                     self._close_current_log()
+                    # 任务完成后若仍在空中解锁盘旋/待降落，无缝续记 armed_flight 日志直到上锁
+                    if self._is_armed:
+                        self._is_armed_recording = True
+                        self._goal_id = 0
+                        self._record_count = 0
+                        self._start_new_log(0, 'armed_flight')
                     return
-        else:
+        elif not self._is_armed_recording:
             return
 
         if self._csv_writer is None:

@@ -26,6 +26,19 @@ from .serial_manager import SerialResourceManager
 from .process_tracker import ProcessTracker
 from .thread_safety import thread_safe, ThreadSafeDict
 from .geo_utils import GeoUtils
+from .formation_geometry import (
+    DynamicFormationParams,
+    FormationCalculator,
+    FormationOffset,
+    FormationType,
+    FormationYawMode,
+    apply_dynamic_modifiers,
+    assign_followers_to_slots,
+    compute_desired_yaw,
+    local_offset_to_enu,
+    smoothstep_offset,
+    validate_heterogeneous_spacing,
+)
 
 __all__ = [
     'ParamLoader',
@@ -34,5 +47,16 @@ __all__ = [
     'ProcessTracker',
     'thread_safe',
     'ThreadSafeDict',
-    'GeoUtils'
+    'GeoUtils',
+    'DynamicFormationParams',
+    'FormationCalculator',
+    'FormationOffset',
+    'FormationType',
+    'FormationYawMode',
+    'apply_dynamic_modifiers',
+    'assign_followers_to_slots',
+    'compute_desired_yaw',
+    'local_offset_to_enu',
+    'smoothstep_offset',
+    'validate_heterogeneous_spacing',
 ]

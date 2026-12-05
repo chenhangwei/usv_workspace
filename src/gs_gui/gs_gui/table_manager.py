@@ -19,9 +19,11 @@ from PyQt5.QtGui import QStandardItemModel, QStandardItem
 class TableManager:
     """表格管理器，负责USV表格的创建和更新"""
     
-    # 表格列标题 (新增 '信号')
+    # 表格列标题 (中 / 英)
     TABLE_HEADERS = ["编号", "模式", "连接", "信号", "武装", "引导", '电压', '电量', 
                      '电源', '坐标', '速度', '偏角', '导航', '温度']
+    TABLE_HEADERS_EN = ["ID", "Mode", "Link", "RSSI", "Armed", "Guided", "Volt", "Batt",
+                        "Power", "Pos", "Speed", "Yaw", "Nav", "Temp"]
     
     # 导航状态常量
     NAV_STATUS_UNKNOWN = "未知"
@@ -59,31 +61,27 @@ class TableManager:
     @staticmethod
     def map_power_supply_status(status):
         """
-        将电池状态数字映射成文字
+        将电池状态数字映射成文字 (双语)
         0:未知 1:充电 2:放电 3:充满 4:未充电
-        
-        Args:
-            status: 电池状态数字
-            
-        Returns:
-            str: 对应的文字描述
         """
-        status_map = {
-            0: "未知",
-            1: "充电",
-            2: "放电",
-            3: "充满",
-            4: "未充电"
-        }
+        from gs_gui.i18n import is_english
+        if is_english():
+            status_map = {0: "Unknown", 1: "Charging", 2: "Discharging", 3: "Full", 4: "Not Charging"}
+            default_txt = "Unknown"
+        else:
+            status_map = {0: "未知", 1: "充电", 2: "放电", 3: "充满", 4: "未充电"}
+            default_txt = "未知"
         try:
-            return status_map.get(int(status), "未知")
+            return status_map.get(int(status), default_txt)
         except (ValueError, TypeError):
-            return "未知"
+            return default_txt
     
     def refresh_table_header(self):
-        """刷新表格表头"""
-        self.cluster_table_model.setHorizontalHeaderLabels(self.TABLE_HEADERS)
-        self.departed_table_model.setHorizontalHeaderLabels(self.TABLE_HEADERS)
+        """刷新表格表头（跟随当前中英文语言）"""
+        from gs_gui.i18n import is_english
+        headers = self.TABLE_HEADERS_EN if is_english() else self.TABLE_HEADERS
+        self.cluster_table_model.setHorizontalHeaderLabels(headers)
+        self.departed_table_model.setHorizontalHeaderLabels(headers)
     
     def update_cluster_table(self, state_list, usv_nav_status):
         """

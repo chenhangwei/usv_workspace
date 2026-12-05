@@ -331,7 +331,7 @@ def test_dolphin_roll_xml_trigger_progress_and_preview_ring(qapp):
     from gs_gui.cluster_task_manager import ClusterTaskManager
 
     mgr = ClusterTaskManager(ros_signal=None, info_callback=lambda *_: None, warning_callback=lambda *_: None)
-    demo_xml = Path(__file__).resolve().parents[2] / 'Path File' / '仿生海豚-翻滚与双模态转弯演示-60m.xml'
+    demo_xml = Path(__file__).resolve().parents[2] / 'Path File' / '仿生海豚_01豚_翻滚与双模态转弯演示_60m_首步同步.xml'
     parsed = mgr.parse_file(str(demo_xml))
     assert len(parsed) == 5
 

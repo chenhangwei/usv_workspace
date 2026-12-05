@@ -226,6 +226,9 @@ def test_cluster_start_gate_requires_3d_takeoff_preset_height():
     fake_node.get_vehicle_required_takeoff_z = types.MethodType(
         GroundStationNode.get_vehicle_required_takeoff_z, fake_node
     )
+    fake_node.get_vehicle_takeoff_z_tolerance = types.MethodType(
+        GroundStationNode.get_vehicle_takeoff_z_tolerance, fake_node
+    )
     fake_node.validate_3d_cluster_takeoff_ready = types.MethodType(
         GroundStationNode.validate_3d_cluster_takeoff_ready, fake_node
     )
@@ -249,11 +252,21 @@ def test_cluster_start_gate_requires_3d_takeoff_preset_height():
     assert cc._state == ClusterTaskState.RUNNING
     cc.stop_cluster_task('reset')
 
-    # 3) Once usv_01 climbs to Z=2.0m, full heterogeneous 3D+2D cluster starts!
-    fake_node.usv_states['usv_01']['position']['z'] = 2.0
+    # 3) Airframe-adaptive takeoff tolerances:
+    #    flying_sphere tol=0.50m (Z>=1.50m), bionic_dolphin tol=0.80m (Z>=5.20m), bionic_airship tol=1.80m (Z>=13.20m)
+    fake_node.usv_states['usv_01']['position']['z'] = 1.55
+    fake_node.usv_states['usv_02']['position']['z'] = 5.30
+    fake_node.usv_states['usv_03']['position']['z'] = 13.40
     cc.set_cluster_target_point_callback(targets)
     assert cc._state == ClusterTaskState.RUNNING
     cc.stop_cluster_task('reset')
+
+    # Airship at Z=12.80m < 13.20m MUST be blocked
+    fake_node.usv_states['usv_03']['position']['z'] = 12.80
+    cc.set_cluster_target_point_callback(targets)
+    assert cc._state == ClusterTaskState.IDLE
+    assert 'usv_03' in fake_node.ros_signal.node_warning.emitted[-1][0]
+    fake_node.usv_states['usv_03']['position']['z'] = 15.0
 
     # 4) If usv_03 (airship) lands and enters protection_locked, cluster start is blocked again
     fake_node.usv_states['usv_03']['protection_locked'] = True
@@ -307,6 +320,9 @@ def test_instant_step_handover_and_coasting_idle_decel():
     fake_node.is_3d_vehicle = types.MethodType(GroundStationNode.is_3d_vehicle, fake_node)
     fake_node.get_vehicle_required_takeoff_z = types.MethodType(
         GroundStationNode.get_vehicle_required_takeoff_z, fake_node
+    )
+    fake_node.get_vehicle_takeoff_z_tolerance = types.MethodType(
+        GroundStationNode.get_vehicle_takeoff_z_tolerance, fake_node
     )
     fake_node.validate_3d_cluster_takeoff_ready = types.MethodType(
         GroundStationNode.validate_3d_cluster_takeoff_ready, fake_node
@@ -371,3 +387,63 @@ def test_instant_step_handover_and_coasting_idle_decel():
         ctrl.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()
+
+
+def test_airship_stol_takeoff_land_and_orbit_figure8_loiter():
+    """Verify 28m bionic_airship two-stage STOL takeoff/land and post-takeoff orbit/figure8 loiter."""
+    import math
+    if rclpy.ok():
+        rclpy.shutdown()
+    rclpy.init(args=['--ros-args', '-p', 'platform_mode:=3d', '-p', 'vehicle_type:=bionic_airship'])
+    node = UsvControlPx4Node()
+    try:
+        sp_out, mode_out = [], []
+        node.setpoint_pub.publish = lambda m: sp_out.append(m)
+        node.offboard_mode_pub.publish = lambda m: mode_out.append(m)
+        node.vehicle_status = _make_vehicle_status(armed=True)
+
+        # Stage 1 takeoff (Z=1.0m < 4.8m): low-speed vertical liftoff in position mode
+        node.current_position = _make_local_pos(enu_z=1.0)
+        node.takeoff_command_callback(Float32(data=-1.0))
+        node.publish_setpoint()
+        assert mode_out[-1].position is True and mode_out[-1].velocity is False
+
+        # Stage 2 takeoff (Z=5.5m >= 4.8m): switches to horizontal aero spiral climb (velocity mode)
+        node.current_position = _make_local_pos(ned_x=14.0, ned_y=0.0, enu_z=5.5)
+        node.publish_setpoint()
+        assert mode_out[-1].velocity is True and mode_out[-1].position is False
+        v_xy = math.hypot(float(sp_out[-1].velocity[0]), float(sp_out[-1].velocity[1]))
+        assert v_xy >= 1.0
+        assert float(sp_out[-1].velocity[2]) < 0.0  # NED negative = climbing
+
+        # Reached 15.0m: takeoff_ready=True and immediately stays in O-shape loiter (velocity mode)
+        node.current_position = _make_local_pos(ned_x=14.0, ned_y=0.0, enu_z=15.0)
+        node.publish_setpoint()
+        assert node._takeoff_ready is True
+        assert node._airship_loiter_center is not None
+        assert mode_out[-1].velocity is True
+
+        # Switch to figure8 pattern and verify lobe flip near center
+        node.airship_loiter_pattern = 'figure8'
+        prev_lobe = node._airship_fig8_lobe
+        node.current_position = _make_local_pos(ned_x=0.5, ned_y=0.5, enu_z=15.0)
+        node._publish_idle_hold_setpoint()
+        assert node._airship_fig8_lobe == -prev_lobe
+
+        # Stage 1 land (Z=12.0m > 4.8m): aero spiral descent (velocity mode, vz_ned > 0)
+        node.land_command_callback(Float32(data=-1.0))
+        node.current_position = _make_local_pos(ned_x=14.0, ned_y=0.0, enu_z=12.0)
+        node.publish_setpoint()
+        assert mode_out[-1].velocity is True
+        assert float(sp_out[-1].velocity[2]) > 0.0  # NED positive = descending
+
+        # Stage 2 land (Z=4.0m <= 4.8m): transitions to gentle vertical landing (position mode)
+        node.current_position = _make_local_pos(ned_x=14.0, ned_y=0.0, enu_z=4.0)
+        node.publish_setpoint()
+        assert node._airship_land_vertical_phase is True
+        assert mode_out[-1].position is True
+    finally:
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+

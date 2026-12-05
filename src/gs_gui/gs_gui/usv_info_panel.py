@@ -449,6 +449,12 @@ class UsvInfoPanel(QWidget):
         layout.addWidget(self._create_key_label("Yaw:"), 3, 0)
         layout.addWidget(self.yaw_label, 3, 1)
         layout.addWidget(QLabel("°"), 3, 2)
+
+        # 当前飞行/航行速度
+        self.speed_label = self._create_value_label("--")
+        layout.addWidget(self._create_key_label("速度:"), 4, 0)
+        layout.addWidget(self.speed_label, 4, 1)
+        layout.addWidget(QLabel("m/s"), 4, 2)
         
         layout.setColumnStretch(1, 1)
         group.setLayout(layout)
@@ -757,6 +763,17 @@ class UsvInfoPanel(QWidget):
                     self.yaw_label.setText("--")
             else:
                 self.yaw_label.setText("--")
+
+            # 当前速度（3D 合速度）
+            vel_lin = (state.get('velocity', {}) or {}).get('linear', {}) or {}
+            try:
+                import math
+                vx_s = float(vel_lin.get('x', 0.0) or 0.0)
+                vy_s = float(vel_lin.get('y', 0.0) or 0.0)
+                vz_s = float(vel_lin.get('z', 0.0) or 0.0)
+                self.speed_label.setText(self._format_float(math.sqrt(vx_s * vx_s + vy_s * vy_s + vz_s * vz_s), precision=2))
+            except (ValueError, TypeError):
+                self.speed_label.setText("--")
             
             # 更新电池信息
             battery_pct = state.get('battery_percentage', 0)
@@ -827,6 +844,7 @@ class UsvInfoPanel(QWidget):
         self.y_label.setText("--")
         self.z_label.setText("--")
         self.yaw_label.setText("--")
+        self.speed_label.setText("--")
         
         self.battery_bar.setValue(0)
         self.voltage_label.setText("--")

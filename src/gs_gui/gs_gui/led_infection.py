@@ -1,87 +1,92 @@
 """
-LED感染处理器模块
-处理LED感染逻辑
+LED 3D 互动与传染处理器模块
+支持：
+1. 3D 欧氏距离判定（包含 Z 轴高度差，避免水面船与高空飞艇水平投影重合时误传染）
+2. 异构安全包络自适应触发半径：max(基础传染距离, safety_radius_a + safety_radius_b + margin)
+3. 混色/传染颜色平滑传递，离开范围后下发 clear_infect 无损恢复原演出光场
 """
 
+
 class LedInfectionHandler:
-    def __init__(self, node):
+    def __init__(self, node, blend_ratio: float = 0.0, radius_margin: float = 1.5):
         self.node = node
-        # LED感染相关变量在主节点中管理
+        # blend_ratio=0.0 表示完全跟随传染源颜色；(0, 1) 表示与目标原色混合融合
+        self.blend_ratio = max(0.0, min(1.0, float(blend_ratio)))
+        self.radius_margin = max(0.0, float(radius_margin))
 
     def check_usv_infect(self):
         """
-        检查USV之间的LED传染逻辑
-        传染模式下，被传染的USV会实时跟随传染源的LED颜色变化
+        检查 USV 之间的 3D LED 传染逻辑。
+        传染模式下，被传染的载具会实时跟随（或融合）传染源的 LED 颜色变化。
         """
-        # 获取USV状态列表
         usv_list = list(self.node.usv_states.values())
-        # 获取USV数量
         n = len(usv_list)
-        # 如果USV数量少于2个，直接返回
         if n < 2:
             return
 
-        # 创建传染对集合
         infect_pairs = set()
-        # 检查所有USV对之间的距离
         for i in range(n):
             for j in range(i + 1, n):
-                # 获取两个USV的状态
                 usv_a = usv_list[i]
                 usv_b = usv_list[j]
-                # 获取USV ID
                 id_a = usv_a['namespace']
                 id_b = usv_b['namespace']
 
-                # 计算两个USV之间的距离平方
                 distance_squared = self._calculate_distance_squared(usv_a, usv_b)
-                # 如果距离小于传染距离
-                if distance_squared <= self.node.INFECTION_DISTANCE_SQUARED:
-                    # 确定源和目标USV（按ID排序）
-                    src_id, dst_id, src_color, src_mode = self._determine_infection_source(
+                threshold_sq = self._effective_threshold_squared(usv_a, usv_b)
+                if distance_squared <= threshold_sq:
+                    src_id, dst_id, src_color, _src_mode = self._determine_infection_source(
                         id_a, id_b)
-                    # 添加到传染对集合
                     infect_pairs.add((src_id, dst_id))
                     self.node._usv_infection_sources[dst_id] = src_id
                     self.node._usv_infecting.add(dst_id)
 
-                    # 记录目标USV的原始LED模式（仅在首次传染时记录）
                     self._record_original_led_mode(dst_id)
+                    target_color = self._compute_infected_color(dst_id, src_color)
+                    self._send_infection_command(dst_id, target_color)
 
-                    # 发送传染指令（实时跟随传染源的颜色）
-                    self._send_infection_command(dst_id, src_color)
-
-        # 对每个传染源立即同步一次颜色，避免等待下一轮状态上报
         if infect_pairs:
             for src_id in {pair[0] for pair in infect_pairs}:
                 self.propagate_color_update(src_id)
 
-        # 恢复离开传染范围的USV
         self._restore_led_modes(infect_pairs)
+
+    def _effective_threshold_squared(self, usv_a, usv_b) -> float:
+        """结合基础传染距离与异构载具 safety_radius，计算 3D 有效传染半径平方。"""
+        base_sq = float(getattr(self.node, 'INFECTION_DISTANCE_SQUARED', 4.0))
+        ra = float(usv_a.get('safety_radius', 0.0) or 0.0)
+        rb = float(usv_b.get('safety_radius', 0.0) or 0.0)
+        if ra > 0.0 or rb > 0.0:
+            envelope = ra + rb + self.radius_margin
+            return max(base_sq, envelope * envelope)
+        return base_sq
 
     def _calculate_distance_squared(self, usv_a, usv_b):
         """
-        计算两个USV之间的距离平方
-        
-        Args:
-            usv_a (dict): 第一个USV的状态
-            usv_b (dict): 第二个USV的状态
-            
-        Returns:
-            float: 距离平方，如果无法计算则返回无穷大
+        计算两个载具之间的 3D 距离平方 (含 Z 轴高度差)。
         """
-        # 获取位置信息
         pos_a = usv_a.get('position', {})
         pos_b = usv_b.get('position', {})
         try:
-            # 提取坐标值
-            xa, ya = float(pos_a.get('x', 0)), float(pos_a.get('y', 0))
-            xb, yb = float(pos_b.get('x', 0)), float(pos_b.get('y', 0))
-            # 计算距离平方
-            return (xa - xb) ** 2 + (ya - yb) ** 2
-        # 捕获异常并返回无穷大
+            xa, ya, za = float(pos_a.get('x', 0.0)), float(pos_a.get('y', 0.0)), float(pos_a.get('z', 0.0))
+            xb, yb, zb = float(pos_b.get('x', 0.0)), float(pos_b.get('y', 0.0)), float(pos_b.get('z', 0.0))
+            return (xa - xb) ** 2 + (ya - yb) ** 2 + (za - zb) ** 2
         except Exception:
             return float('inf')
+
+    def _compute_infected_color(self, dst_id, src_color):
+        """根据 blend_ratio 计算纯传染色或混色结果。"""
+        if self.blend_ratio <= 0.0:
+            return src_color
+        orig = self.node._usv_led_modes.get(dst_id)
+        if not orig or len(orig[1]) < 3:
+            return src_color
+        dst_color = orig[1]
+        r = self.blend_ratio
+        return [
+            int(round(src_color[i] * (1.0 - r) + dst_color[i] * r))
+            for i in range(3)
+        ]
 
     def _determine_infection_source(self, id_a, id_b):
         """
@@ -143,28 +148,16 @@ class LedInfectionHandler:
 
     def _restore_led_modes(self, infect_pairs):
         """
-        恢复离开传染范围的USV的LED模式
+        恢复离开传染范围的 USV 的 LED 模式：
+        向机载端发送 clear_infect，直接退出传染优先级层以无损恢复下层光效。
         """
-        # 遍历LED模式字典
         for dst_id in list(self.node._usv_led_modes.keys()):
-            # 检查目标USV是否在传染对中
             if not any(dst_id == pair[1] for pair in infect_pairs):
-                # 获取原始LED模式和颜色
-                mode, color = self.node._usv_led_modes[dst_id]
-                # 检查目标USV是否存在对应的LED发布者
                 if dst_id in self.node.usv_manager.led_pubs:
-                    # 根据模式构造命令
-                    if mode == 'color_select':
-                        cmd = f"color_select|{color[0]},{color[1]},{color[2]}"
-                    else:
-                        cmd = mode
-                    # 创建消息
                     from std_msgs.msg import String
                     msg = String()
-                    msg.data = cmd
-                    # 将消息添加到发布队列
+                    msg.data = 'clear_infect'
                     self.node.publish_queue.put((self.node.usv_manager.led_pubs[dst_id], msg))
-                # 删除记录的LED模式
                 del self.node._usv_led_modes[dst_id]
                 self.node._usv_infection_sources.pop(dst_id, None)
                 self.node._usv_infecting.discard(dst_id)

@@ -23,17 +23,46 @@ from dataclasses import dataclass, field, asdict
 from typing import List, Dict, Tuple, Optional, Any
 from xml.dom import minidom
 
+from common_utils import assign_followers_to_slots
 from gs_gui.shape_library import (
     SHAPE_REGISTRY, FORMATION_REGISTRY,
     Waypoint, StepAssignment,
     circle, ellipse, star, polygon, figure_eight, heart,
     zigzag, spiral, line, wave,
+    helix_3d, dolphin_wave_3d, vertical_orbit,
     formation_circle, formation_star, formation_line, formation_v, formation_grid,
+    formation_helix_3d, formation_crown_3d, formation_mothership_escort, formation_sky_water_mirror,
     distribute_paths_to_usvs, formation_to_steps,
     rotate_points, scale_points, translate_points,
 )
 
 logger = logging.getLogger(__name__)
+
+# 仅重心在 X 轴心的仿生海豚支持主动 360° 翻滚；飞行球/双矢量球/飞艇/水面船禁翻滚
+ROLL_CAPABLE_VEHICLE_TYPES = {"bionic_dolphin", "dolphin"}
+
+# 集群时空光场简写 -> 标准 JSON 场景展开模板
+SWARM_LED_PRESETS: Dict[str, Dict[str, Any]] = {
+    "ripple_3d": {"effect": "ripple_3d", "palette": "aurora", "origin": [0, 0, 2], "wave_speed": 4.0, "wavelength": 14.0},
+    "spatial_wave": {"effect": "spatial_wave", "palette": "cyber", "direction": [1, 0, 0], "wave_speed": 5.0, "wavelength": 16.0},
+    "aurora_altitude": {"effect": "aurora_altitude", "palette": "aurora", "period_s": 6.0},
+    "domino": {"effect": "domino", "palette": "sunset", "period_s": 4.0, "domino_step_s": 0.4},
+    "comet": {"effect": "comet", "color": [0, 220, 255], "secondary_color": [20, 40, 120], "period_s": 2.0},
+    "motion_coupled": {"effect": "motion_coupled", "palette": "ocean"},
+}
+
+
+def serialize_led_spec(led: Any, led_scene: Optional[Dict[str, Any]] = None) -> str:
+    """将 SegmentPlan 中的 led / led_scene 标准化为 XML led 属性字符串。"""
+    if isinstance(led_scene, dict) and led_scene:
+        return json.dumps(led_scene, ensure_ascii=False, separators=(",", ":"))
+    if isinstance(led, dict):
+        return json.dumps(led, ensure_ascii=False, separators=(",", ":"))
+    text = str(led or "0").strip()
+    lower = text.lower()
+    if lower in SWARM_LED_PRESETS:
+        return json.dumps(SWARM_LED_PRESETS[lower], ensure_ascii=False, separators=(",", ":"))
+    return text
 
 
 # ────────────────────── 编排计划数据结构 ──────────────────────
@@ -47,11 +76,13 @@ class SegmentPlan:
     velocity: float = 0.5
     nav_mode: str = "async"
     led: str = "0"
+    led_scene: Optional[Dict[str, Any]] = None
     sync_timeout: float = 10.0
     yaw_mode: str = "auto"
-    maneuver_type: Optional[str] = None
+    maneuver_type: Optional[str] = None          # "rotate" | "spin" | "roll"
     maneuver_circles: Optional[float] = None
-    maneuver_direction: Optional[str] = None
+    maneuver_direction: Optional[str] = None     # "clockwise" | "ccw" | "positive" | "negative"
+    maneuver_trigger_progress: Optional[float] = None
     description: str = ""
 
 
@@ -60,6 +91,8 @@ class ChoreographyPlan:
     """完整编排计划。"""
     title: str = "未命名表演"
     usv_ids: List[str] = field(default_factory=lambda: ["usv_01", "usv_02", "usv_03"])
+    # 可选异构机型配置: {usv_id: {"vehicle_type": ..., "platform_mode": "2d"|"3d", "default_altitude": float}}
+    vehicle_profiles: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     segments: List[SegmentPlan] = field(default_factory=list)
 
 
@@ -80,29 +113,38 @@ SYSTEM_PROMPT = """你是一个水面无人船（USV）集群表演编排助手�
 - "spiral": 螺旋。参数: center=[x,y], start_radius=float, end_radius=float, num_turns=float
 - "line": 直线。参数: start=[x,y], end=[x,y], num_points=int
 - "wave": 波浪。参数: start=[x,y], end=[x,y], amplitude=float, wavelength=float
+- "helix_3d": 3D螺旋上升/下降。参数: center=[x,y], radius=float, z_start=float, z_end=float, num_turns=float, num_points=int
+- "dolphin_wave_3d": 仿生海豚3D跃浪。参数: start=[x,y], end=[x,y], z_base=float, z_amp=float, num_waves=float
+- "vertical_orbit": 立体倾斜环绕轨道。参数: center=[x,y], radius=float, z_base=float, z_amp=float, num_points=int
 
-队形图形（多USV同时到达组成图案）:
+队形图形（多载具同时到达组成2D/3D图案）:
 - "circle": 圆形队列。参数: center=[x,y], radius=float
 - "star": 星形队列。参数: center=[x,y], radius=float, num_points=int
 - "line": 一字排列。参数: center=[x,y], spacing=float, heading=float(弧度)
 - "v_shape": V字形队列。参数: center=[x,y], spacing_along=float, spacing_cross=float, heading=float
 - "grid": 网格排列。参数: center=[x,y], spacing=float, cols=int, rows=int
+- "helix_3d": 3D螺旋阶梯队形。参数: center=[x,y], radius=float, z_base=float, z_step=float
+- "crown_3d": 立体皇冠/莲花队形。参数: center=[x,y], radius=float, z_base=float, z_amp=float
+- "mothership_escort": 母舰立体护航队形。参数: center=[x,y], radius=float, z_top=float, z_step=float
+- "sky_water_mirror": 天地镜像队形。参数: center=[x,y], radius=float, z_high=float, z_low=float
 
-## LED 灯效
-- "0": 关闭
-- "rainbow": 彩虹色
-- "red", "green", "blue", "white", "yellow", "purple": 纯色
-- "breath_red", "breath_blue", "breath_green": 呼吸灯
+## LED 时空光场与灯效 (led 或 led_scene)
+- "0": 保持不变
+- 预设集群光场: "ripple_3d" (3D球面涟漪), "spatial_wave" (海空扫光), "aurora_altitude" (高度分层极光), "domino" (多米诺接力波), "comet" (彗星流光), "motion_coupled" (速度耦合)
+- 美学色板流光: "aurora", "sunset", "cyber", "ocean", "rainbow", "fire", "starlight"
+- 纯色/呼吸: "red", "green", "blue", "white", "yellow", "purple", "cyan", "gold", "breath_red", "breath_blue", "breath_green"
+- 结构化光场: 可传 "led_scene": {"effect": "ripple_3d", "palette": "aurora", "origin": [0,0,2], "wave_speed": 4.0}
 
 ## 导航模式 (nav_mode)
-- "async": 异步，各USV独立导航不等待
-- "sync": 同步，所有USV到达后才进行下一步
+- "async": 异步，各载具独立导航不等待
+- "sync": 同步，所有载具到达后才进行下一步
 - "rotate": 到达后原地旋转
 - "terminal": 终止导航
 
 ## 机动动作 (maneuver)
 - "rotate": 原地旋转。circles=圈数, direction="clockwise"/"ccw"
 - "spin": 高速旋转。circles=圈数, direction="clockwise"/"ccw"
+- "roll": 巡航360°横滚翻滚（⚠️仅仿生海豚 bionic_dolphin 支持，飞行球/飞艇/水面船禁止翻滚）。circles=1, direction="positive"/"negative", trigger_progress=0.5
 
 ## 输出格式
 
@@ -248,11 +290,13 @@ def parse_plan_json(raw: str) -> ChoreographyPlan:
             velocity=float(seg_data.get("velocity", 0.5)),
             nav_mode=seg_data.get("nav_mode", "async"),
             led=str(seg_data.get("led", "0")),
+            led_scene=seg_data.get("led_scene") if isinstance(seg_data.get("led_scene"), dict) else None,
             sync_timeout=float(seg_data.get("sync_timeout", 10.0)),
             yaw_mode=seg_data.get("yaw_mode", "auto"),
             maneuver_type=seg_data.get("maneuver_type"),
             maneuver_circles=seg_data.get("maneuver_circles"),
             maneuver_direction=seg_data.get("maneuver_direction"),
+            maneuver_trigger_progress=seg_data.get("maneuver_trigger_progress"),
             description=seg_data.get("description", ""),
         )
         plan.segments.append(segment)
@@ -358,20 +402,91 @@ def _generate_maneuver_steps(
     )]
 
 
+def _apply_vehicle_constraints(
+    steps: List[StepAssignment],
+    vehicle_profiles: Dict[str, Dict[str, Any]],
+    segment: SegmentPlan,
+) -> List[StepAssignment]:
+    """
+    应用异构载具物理约束：
+    1. 2D 水面载具强制 z=0.0；3D 载具若路径 z==0 则按 default_altitude 自动分层。
+    2. roll 翻滚机动仅下发给 bionic_dolphin；严禁下发给飞行球/双矢量球/飞艇/水面船。
+    3. 标准化 led / led_scene 为机载可解析格式。
+    """
+    led_str = serialize_led_spec(segment.led, segment.led_scene)
+    is_roll = (segment.maneuver_type or "").lower() in ("roll", "barrel_roll", "flip_roll")
+
+    for idx, step in enumerate(steps):
+        step.led = led_str
+        for uid, wp in list(step.positions.items()):
+            prof = vehicle_profiles.get(uid, {}) or {}
+            pm = str(prof.get("platform_mode", "")).lower()
+            vtype = str(prof.get("vehicle_type", "")).lower()
+            def_alt = float(prof.get("default_altitude", 0.0) or 0.0)
+
+            if pm == "2d" or vtype in ("usv", "usv_diff"):
+                step.positions[uid] = Waypoint(wp.x, wp.y, 0.0)
+            elif abs(wp.z) < 1e-4 and def_alt > 0.0:
+                step.positions[uid] = Waypoint(wp.x, wp.y, def_alt)
+
+            # 巡航翻滚仅允许仿生海豚执行（且挂在合适航段上）
+            if is_roll and (not vehicle_profiles or vtype in ROLL_CAPABLE_VEHICLE_TYPES):
+                if idx == len(steps) // 2 or len(steps) == 1:
+                    step.per_usv_maneuvers[uid] = {
+                        "type": "roll",
+                        "circles": abs(float(segment.maneuver_circles or 1.0)),
+                        "direction": segment.maneuver_direction or "positive",
+                        "trigger_progress": (
+                            float(segment.maneuver_trigger_progress)
+                            if segment.maneuver_trigger_progress is not None
+                            else 0.5
+                        ),
+                    }
+        if is_roll:
+            # 改用 per_usv_maneuvers 精确控制，避免广播给不支持翻滚的机型
+            step.maneuver_type = None
+            step.maneuver_circles = None
+            step.maneuver_direction = None
+
+    return steps
+
+
 def plan_to_steps(plan: ChoreographyPlan) -> List[StepAssignment]:
-    """将编排计划转换为完整的步骤列表。"""
-    all_steps = []
+    """将编排计划转换为完整的步骤列表（含异构约束与最优无交叉队形匹配）。"""
+    all_steps: List[StepAssignment] = []
+    last_positions: Dict[str, Tuple[float, float, float]] = {}
+    pmodes = {
+        uid: str((plan.vehicle_profiles.get(uid, {}) or {}).get("platform_mode", "3d")).lower()
+        for uid in plan.usv_ids
+    }
+
     for segment in plan.segments:
         if segment.type == "path_trace":
             steps = _generate_path_trace_steps(segment, plan.usv_ids)
         elif segment.type == "formation":
-            steps = _generate_formation_steps(segment, plan.usv_ids)
+            # 若存在上一步位置，对目标队形槽位做最优无交叉指派
+            ordered_ids = list(plan.usv_ids)
+            if last_positions and segment.shape in FORMATION_REGISTRY:
+                func = FORMATION_REGISTRY[segment.shape]["func"]
+                params = dict(segment.params)
+                params["count"] = len(ordered_ids)
+                pts = func(**params)
+                slot_world = [(p.x, p.y, p.z) for p in pts]
+                ordered_ids = assign_followers_to_slots(ordered_ids, last_positions, slot_world, pmodes)
+            steps = _generate_formation_steps(segment, ordered_ids)
         elif segment.type == "maneuver":
             steps = _generate_maneuver_steps(segment, plan.usv_ids)
         else:
             logger.warning(f"未知段落类型 '{segment.type}'，跳过")
             continue
+
+        steps = _apply_vehicle_constraints(steps, plan.vehicle_profiles, segment)
         all_steps.extend(steps)
+        if steps:
+            last_positions = {
+                uid: (wp.x, wp.y, wp.z)
+                for uid, wp in steps[-1].positions.items()
+            }
     return all_steps
 
 
@@ -413,12 +528,24 @@ def steps_to_xml(steps: List[StepAssignment]) -> str:
             val_elem = ET.SubElement(vel_elem, "value")
             val_elem.text = f"{step.velocity:.3f}"
 
-            if step.maneuver_type:
+            per_m = step.per_usv_maneuvers.get(usv_id)
+            if per_m:
+                maneuver_attrs = {"type": str(per_m["type"])}
+                if per_m.get("circles") is not None:
+                    maneuver_attrs["circles"] = str(abs(per_m["circles"]))
+                if per_m.get("direction"):
+                    maneuver_attrs["direction"] = str(per_m["direction"])
+                if per_m.get("trigger_progress") is not None:
+                    maneuver_attrs["trigger_progress"] = f"{float(per_m['trigger_progress']):.2f}"
+                ET.SubElement(usv_elem, "maneuver", **maneuver_attrs)
+            elif step.maneuver_type:
                 maneuver_attrs = {"type": step.maneuver_type}
                 if step.maneuver_circles is not None:
                     maneuver_attrs["circles"] = str(abs(step.maneuver_circles))
                 if step.maneuver_direction:
                     maneuver_attrs["direction"] = step.maneuver_direction
+                if step.maneuver_trigger_progress is not None:
+                    maneuver_attrs["trigger_progress"] = f"{float(step.maneuver_trigger_progress):.2f}"
                 ET.SubElement(usv_elem, "maneuver", **maneuver_attrs)
 
     # 格式化为带缩进的 XML
@@ -541,3 +668,72 @@ class Choreographer:
             )]
         )
         return self.generate_from_plan(plan)
+
+
+def build_heterogeneous_showcase_plan(
+    usv_ids: Optional[List[str]] = None,
+    vehicle_profiles: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> ChoreographyPlan:
+    """
+    内置四幕《海空极光交响》异构声光电示范剧目（可直接导出 XML 运行或预演）：
+    - 第1幕：母舰立体护航同步集结 + 海空分层极光 (aurora_altitude)
+    - 第2幕：3D 立体倾斜环绕 + 仿生海豚巡航翻滚 + 3D 球面涟漪 (ripple_3d)
+    - 第3幕：立体皇冠/莲花绽放同步变阵 + 多米诺日落光波 (domino)
+    - 第4幕：天地镜像收官 + 空间扫光 (spatial_wave)
+    """
+    ids = list(usv_ids or ["usv_01", "usv_02", "usv_03", "usv_04"])
+    profiles = vehicle_profiles or {
+        "usv_01": {"vehicle_type": "bionic_airship", "platform_mode": "3d", "default_altitude": 15.0},
+        "usv_02": {"vehicle_type": "bionic_dolphin", "platform_mode": "3d", "default_altitude": 6.0},
+        "usv_03": {"vehicle_type": "flying_sphere", "platform_mode": "3d", "default_altitude": 2.5},
+        "usv_04": {"vehicle_type": "usv_diff", "platform_mode": "2d", "default_altitude": 0.0},
+    }
+    return ChoreographyPlan(
+        title="海空极光交响（四幕异构立体大秀）",
+        usv_ids=ids,
+        vehicle_profiles=profiles,
+        segments=[
+            SegmentPlan(
+                type="formation",
+                shape="mothership_escort",
+                params={"center": (0.0, 0.0), "radius": 18.0, "z_top": 15.0, "z_step": 4.5},
+                velocity=0.8,
+                nav_mode="sync",
+                sync_timeout=60.0,
+                led="aurora_altitude",
+                description="第1幕：母舰高空就位，海空立体护航集结",
+            ),
+            SegmentPlan(
+                type="path_trace",
+                shape="vertical_orbit",
+                params={"center": (0.0, 0.0), "radius": 16.0, "z_base": 6.0, "z_amp": 2.0, "num_points": 8},
+                velocity=1.0,
+                nav_mode="async",
+                led="ripple_3d",
+                maneuver_type="roll",
+                maneuver_circles=1.0,
+                maneuver_direction="positive",
+                maneuver_trigger_progress=0.5,
+                description="第2幕：立体环绕巡航，仿生海豚中段翻滚，全群3D涟漪光场",
+            ),
+            SegmentPlan(
+                type="formation",
+                shape="crown_3d",
+                params={"center": (0.0, 0.0), "radius": 14.0, "z_base": 5.0, "z_amp": 2.5},
+                velocity=0.8,
+                nav_mode="sync",
+                sync_timeout=60.0,
+                led="domino",
+                description="第3幕：立体皇冠同步绽放，多米诺日落接力光波",
+            ),
+            SegmentPlan(
+                type="formation",
+                shape="sky_water_mirror",
+                params={"center": (0.0, 0.0), "radius": 12.0, "z_high": 9.5, "z_low": 2.0},
+                velocity=0.6,
+                nav_mode="terminal",
+                led="spatial_wave",
+                description="第4幕：天地镜像收官定格，赛博空间扫光",
+            ),
+        ],
+    )

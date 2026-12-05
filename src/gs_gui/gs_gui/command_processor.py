@@ -393,15 +393,22 @@ class CommandProcessor:
             str: 命令类型 ('led', 'sound', 'action', 'unknown')
         """
         # 转换为小写
-        msg_lower = msg.lower()
+        msg_lower = msg.strip().lower()
         # 根据关键字识别命令类型
         if msg_lower.startswith('exclude_cluster:'):
             return 'exclude_cluster'
         elif msg_lower.startswith('include_cluster:'):
             return 'include_cluster'
+        elif msg_lower.startswith('{') and any(k in msg_lower for k in ('"effect"', '"palette"', '"led"')):
+            return 'led'
         elif "sound" in msg_lower:
             return 'sound'
-        elif "led" in msg_lower or "color" in msg_lower:
+        elif (
+            "led" in msg_lower
+            or "color" in msg_lower
+            or msg_lower in ('rainbow', 'aurora', 'sunset', 'cyber', 'ocean', 'fire', 'starlight', 'clear_infect')
+            or msg_lower.startswith('breath_')
+        ):
             return 'led'
         elif "neck" in msg_lower:
             return 'action'

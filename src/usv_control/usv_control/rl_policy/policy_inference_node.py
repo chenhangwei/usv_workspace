@@ -2340,6 +2340,22 @@ class PolicyInferenceNode(Node):
             actual_omega=omega,
         )
 
+        # 28m 高速飞艇速度-转弯半径耦合调速器：
+        # 仅在直线无障碍长直道全力 60 km/h (16.67 m/s) 巡航；
+        # 入弯 / 大航向误差 / 近距目标 / 避让会遇时自动平滑降速（最低 4.2 m/s），大幅缩小转弯半径以精准切入目标圈！
+        if self._policy.spec.vehicle_type == 'bionic_airship':
+            he_abs_air = abs(he_virt)
+            cos_align = max(0.0, math.cos(min(he_abs_air, math.pi * 0.5)))
+            # 航向对准因子：|he|=0° -> 1.0 (全力 16.67m/s); |he|=45° -> 0.62; |he|>=90° -> 0.25 (~4.2m/s 紧凑过弯)
+            turn_speed_factor = 0.25 + 0.75 * (cos_align ** 2)
+            # 近距目标收速因子：距目标 < 85m 时逐步收速至 ~0.35 * v_cruise (~5.8m/s) 防止高速冲过 8m 目标圈
+            dist_factor = min(1.0, max(0.32, cur_dist_xy / 85.0))
+            # 避让安全收速因子：有近距邻机 (min_sep < 2.4) 时主动降速至 0.60 * v_cruise
+            sep_now = float(obs_3d[14])
+            avoid_factor = 0.60 if sep_now < 2.4 else 1.0
+            v_governed_cap = float(eff_spec.v_cruise) * min(turn_speed_factor, dist_factor, avoid_factor)
+            v_fwd = min(v_fwd, max(4.0, v_governed_cap))
+
         if not self._first_action_logged:
             self.get_logger().info(
                 f'Publishing first pure 3D RL action ({self._policy.spec.vehicle_type}): '

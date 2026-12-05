@@ -93,6 +93,10 @@ mavros:
   ros__parameters:
     port: /dev/ttyUSB1
     baudrate: 115200
+    # 各载具灯带可寻址段数不同：1=整条同色，>1=分段/逐像素流光与渐变
+    pixel_count: 1
+    extend_times: 60
+    enable_maneuver_fx: true
     color_list: [255, 0, 0, 255, 127, 0, 255, 255, 0, 0, 255, 0, 0, 255, 255, 0, 0, 255, 139, 0, 255]
     timer_period_high: 0.03
     timer_period_low: 0.5

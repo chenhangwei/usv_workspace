@@ -28,135 +28,19 @@ from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 
 from common_interfaces.msg import FormationConfig, NavigationGoal, UsvStatus
+from common_utils import (
+    DynamicFormationParams,
+    FormationCalculator,
+    FormationOffset,
+    FormationType,
+    FormationYawMode,
+    apply_dynamic_modifiers,
+    compute_desired_yaw,
+    local_offset_to_enu,
+    smoothstep_offset,
+)
 from geometry_msgs.msg import PoseStamped
 from std_msgs.msg import Bool, Float32, String
-
-
-class FormationType(IntEnum):
-    V_SHAPE = 0    # 人字形
-    LINE = 1       # 一字形
-    DIAMOND = 2    # 菱形
-    TRIANGLE = 3   # 三角形
-    COLUMN = 4     # 纵列
-    S_SHAPE = 5    # S形
-    ESCORT = 6     # 护卫
-
-
-@dataclass
-class FormationOffset:
-    """编队偏移量 (领队坐标系)"""
-    along: float  # 前后偏移 (负 = 后方)
-    cross: float  # 左右偏移 (正 = 右侧)
-
-
-class FormationCalculator:
-    """
-    静态方法类，计算各编队类型中每个跟随者的偏移量（与地面站 FormationCalculator 严格对齐）。
-    所有坐标基于领队坐标系：
-        along: 沿领队航向 (负值 = 后方)
-        cross: 垂直于航向 (正值 = 右侧, 负值 = 左侧)
-    """
-
-    @staticmethod
-    def compute_offsets(
-        formation_type: int,
-        num_followers: int,
-        spacing_along: float,
-        spacing_cross: float,
-    ) -> List[FormationOffset]:
-        if num_followers <= 0:
-            return []
-        try:
-            ftype = FormationType(formation_type)
-        except ValueError:
-            ftype = FormationType.V_SHAPE
-
-        if ftype == FormationType.V_SHAPE:
-            return FormationCalculator._v_shape(num_followers, spacing_along, spacing_cross)
-        if ftype == FormationType.LINE:
-            return FormationCalculator._line(num_followers, spacing_cross)
-        if ftype == FormationType.DIAMOND:
-            return FormationCalculator._diamond(num_followers, spacing_along, spacing_cross)
-        if ftype == FormationType.TRIANGLE:
-            return FormationCalculator._triangle(num_followers, spacing_along, spacing_cross)
-        if ftype == FormationType.COLUMN:
-            return FormationCalculator._column(num_followers, spacing_along)
-        if ftype == FormationType.S_SHAPE:
-            return FormationCalculator._s_shape(num_followers, spacing_along)
-        if ftype == FormationType.ESCORT:
-            return FormationCalculator._escort(num_followers, spacing_along)
-        return FormationCalculator._v_shape(num_followers, spacing_along, spacing_cross)
-
-    @staticmethod
-    def _v_shape(n: int, dx: float, dy: float) -> List[FormationOffset]:
-        offsets = []
-        for i in range(n):
-            row = (i // 2) + 1
-            cross = -row * dy if i % 2 == 0 else row * dy
-            offsets.append(FormationOffset(along=-row * dx, cross=cross))
-        return offsets
-
-    @staticmethod
-    def _line(n: int, dy: float) -> List[FormationOffset]:
-        offsets = []
-        for i in range(n):
-            rank = (i // 2) + 1
-            cross = -rank * dy if i % 2 == 0 else rank * dy
-            offsets.append(FormationOffset(along=0.0, cross=cross))
-        return offsets
-
-    @staticmethod
-    def _column(n: int, dx: float) -> List[FormationOffset]:
-        return [FormationOffset(along=-(i + 1) * dx, cross=0.0) for i in range(n)]
-
-    @staticmethod
-    def _s_shape(n: int, dx: float) -> List[FormationOffset]:
-        return [FormationOffset(along=-(i + 1) * dx, cross=0.0) for i in range(n)]
-
-    @staticmethod
-    def _escort(n: int, radius: float) -> List[FormationOffset]:
-        offsets = []
-        for i in range(n):
-            angle = math.pi + 2.0 * math.pi * i / max(n, 1)
-            offsets.append(FormationOffset(along=radius * math.cos(angle), cross=radius * math.sin(angle)))
-        return offsets
-
-    @staticmethod
-    def _diamond(n: int, dx: float, dy: float) -> List[FormationOffset]:
-        offsets = []
-        row = 1
-        placed = 0
-        while placed < n:
-            if row % 2 == 1:
-                if placed < n:
-                    offsets.append(FormationOffset(along=-row * dx, cross=-dy))
-                    placed += 1
-                if placed < n:
-                    offsets.append(FormationOffset(along=-row * dx, cross=dy))
-                    placed += 1
-            else:
-                if placed < n:
-                    offsets.append(FormationOffset(along=-row * dx, cross=0.0))
-                    placed += 1
-            row += 1
-        return offsets
-
-    @staticmethod
-    def _triangle(n: int, dx: float, dy: float) -> List[FormationOffset]:
-        offsets = []
-        placed = 0
-        row = 1
-        while placed < n:
-            count_in_row = row + 1
-            total_width = (count_in_row - 1) * dy
-            start_cross = -total_width / 2.0
-            for j in range(count_in_row):
-                if placed >= n:
-                    break
-                offsets.append(FormationOffset(along=-row * dx, cross=start_cross + j * dy))
-                placed += 1
-            row += 1
-        return offsets
 
 
 class FormationFollowerNode(Node):
@@ -209,6 +93,14 @@ class FormationFollowerNode(Node):
         self._formation_type: int = 0
         self._spacing_along: float = 1.0
         self._spacing_cross: float = 1.0
+        self._spacing_vertical: float = 0.0
+        self._morph_duration: float = 0.0
+        self._morph_start_time: float = 0.0
+        self._morph_start_offset: Optional[FormationOffset] = None
+        self._last_applied_offset: Optional[FormationOffset] = None
+        self._dyn_params = DynamicFormationParams()
+        self._yaw_mode: int = int(FormationYawMode.FOLLOW_LEADER)
+        self._sync_start_time: float = 0.0
         self._leader_timeout: float = 3.0
         self._follower_speed: float = 0.0
         self._update_rate: float = 10.0
@@ -330,6 +222,20 @@ class FormationFollowerNode(Node):
         self._formation_type = int(msg.formation_type)
         self._spacing_along = max(0.3, float(msg.spacing_along))
         self._spacing_cross = max(0.3, float(msg.spacing_cross))
+        self._spacing_vertical = float(getattr(msg, 'spacing_vertical', 0.0))
+        self._morph_duration = max(0.0, float(getattr(msg, 'morph_duration', 0.0)))
+        self._yaw_mode = int(getattr(msg, 'yaw_mode', int(FormationYawMode.FOLLOW_LEADER)))
+        sync_t = float(getattr(msg, 'sync_start_time', 0.0))
+        self._sync_start_time = sync_t if sync_t > 0.0 else self._now()
+        self._dyn_params = DynamicFormationParams(
+            orbit_angular_vel=float(getattr(msg, 'orbit_angular_vel', 0.0)),
+            breathing_amp=float(getattr(msg, 'breathing_amp', 0.0)),
+            breathing_period=max(0.5, float(getattr(msg, 'breathing_period', 8.0)) or 8.0),
+            wave_3d_amp=float(getattr(msg, 'wave_3d_amp', 0.0)),
+            wave_3d_period=max(0.5, float(getattr(msg, 'wave_3d_period', 8.0)) or 8.0),
+            s_shape_period=self.S_SHAPE_PERIOD,
+            phase_step=self.S_SHAPE_PHASE_STEP,
+        )
         self._update_rate = max(1.0, min(50.0, float(msg.update_rate) if msg.update_rate > 0 else 10.0))
         self._leader_timeout = max(1.0, float(msg.leader_timeout) if msg.leader_timeout > 0 else 5.0)
         self._follower_speed = float(msg.follower_speed)
@@ -339,6 +245,7 @@ class FormationFollowerNode(Node):
             len(msg.follower_ids),
             self._spacing_along,
             self._spacing_cross,
+            self._spacing_vertical,
         )
 
         if self._my_index >= len(self._offsets):
@@ -350,15 +257,22 @@ class FormationFollowerNode(Node):
         my_offset = self._offsets[self._my_index]
         self.get_logger().info(
             f'编队角色: 跟随者 #{self._my_index}, '
-            f'偏移 along={my_offset.along:.2f}m cross={my_offset.cross:.2f}m, '
-            f'领队={self._leader_id}'
+            f'3D偏移 along={my_offset.along:.2f}m cross={my_offset.cross:.2f}m dz={my_offset.vertical:.2f}m, '
+            f'morph={self._morph_duration:.1f}s, 领队={self._leader_id}'
         )
 
         if self._active:
-            # 运行中动态切换队形/间距：平滑更新，不重置停止信号
+            # 运行中动态切换队形/间距：记录平滑 Morph 起点
+            if self._morph_duration > 0.05 and self._last_applied_offset is not None:
+                self._morph_start_offset = self._last_applied_offset
+                self._morph_start_time = self._now()
+            else:
+                self._morph_start_offset = None
             self._last_target = None
             return
 
+        self._morph_start_offset = None
+        self._last_applied_offset = my_offset
         self._start_formation()
 
     def _start_formation(self) -> None:
@@ -479,7 +393,31 @@ class FormationFollowerNode(Node):
         if self._my_index < 0 or self._my_index >= len(self._offsets):
             return
 
-        offset = self._offsets[self._my_index]
+        base_offset = self._offsets[self._my_index]
+
+        # 1. 若处于平滑变阵 (Morph) 过渡期，执行 Smoothstep 插值 + 3D 载具轻微错层防交叉
+        if self._morph_start_offset is not None and self._morph_duration > 0.05:
+            morph_progress = (now - self._morph_start_time) / self._morph_duration
+            if morph_progress >= 1.0:
+                self._morph_start_offset = None
+                cur_base = base_offset
+            else:
+                stagger = (0.6 if (self._my_index % 2 == 0) else -0.6) if self.platform_mode == '3d' else 0.0
+                cur_base = smoothstep_offset(self._morph_start_offset, base_offset, morph_progress, stagger_dz=stagger)
+        else:
+            cur_base = base_offset
+
+        # 2. 叠加全局时钟同步的动态演清算子（S形/呼吸/公转/3D波浪）
+        elapsed = max(0.0, now - self._sync_start_time)
+        dyn_offset = apply_dynamic_modifiers(
+            cur_base,
+            self._formation_type,
+            self._my_index,
+            self._spacing_cross,
+            elapsed,
+            self._dyn_params,
+        )
+        self._last_applied_offset = dyn_offset
 
         # 限制外推窗口，防止短时抖动造成目标跳变
         dt_extrap = max(0.0, min(time_since_update, 0.5))
@@ -488,33 +426,24 @@ class FormationFollowerNode(Node):
         est_leader_z = self._leader_z + self._leader_vz * dt_extrap
         leader_yaw = self._leader_yaw
 
-        effective_cross = offset.cross
-        if self._formation_type == int(FormationType.S_SHAPE):
-            elapsed = now - self._s_shape_start_time
-            omega = 2.0 * math.pi / self.S_SHAPE_PERIOD
-            phase = self._my_index * self.S_SHAPE_PHASE_STEP
-            effective_cross += self._spacing_cross * math.sin(omega * elapsed - phase)
-
-        # 领队局部系 (along 前, cross 右) -> ENU 全局系 (X 东, Y 北, yaw 从东逆时针为正)
-        target_x = (
-            est_leader_x
-            + offset.along * math.cos(leader_yaw)
-            + effective_cross * math.sin(leader_yaw)
-        )
-        target_y = (
-            est_leader_y
-            + offset.along * math.sin(leader_yaw)
-            - effective_cross * math.cos(leader_yaw)
+        target_x, target_y, raw_target_z = local_offset_to_enu(
+            est_leader_x, est_leader_y, est_leader_z, leader_yaw, dyn_offset
         )
 
-        # Z 高度策略：2D 水面船固定 0.0；3D 载具跟随空中领队高度，若领队在水面则保持安全飞行高度
+        # Z 高度策略：2D 水面船固定 0.0；3D 载具应用立体高度偏移并保留 1.0m 安全下限
         if self.platform_mode == '3d':
-            if est_leader_z > 0.3:
-                target_z = est_leader_z
-            else:
-                target_z = max(self._my_z, 1.5)
+            base_z = raw_target_z if est_leader_z > 0.3 else (max(self._my_z, 1.5) + dyn_offset.vertical)
+            target_z = max(1.0, base_z)
         else:
             target_z = 0.0
+
+        desired_yaw, enable_yaw = compute_desired_yaw(
+            self._yaw_mode,
+            leader_yaw,
+            (est_leader_x, est_leader_y),
+            (target_x, target_y),
+            self._dyn_params.orbit_angular_vel,
+        )
 
         self._deviation = math.hypot(self._my_x - target_x, self._my_y - target_y)
         if self._deviation > self.DEVIATION_THRESHOLD:
@@ -535,14 +464,14 @@ class FormationFollowerNode(Node):
                     self._update_speed()
                 return
 
-        self._send_nav_goal(target_x, target_y, target_z, leader_yaw)
+        self._send_nav_goal(target_x, target_y, target_z, desired_yaw, enable_yaw=enable_yaw)
         self._last_target = (target_x, target_y, target_z)
 
         if now - self._last_speed_update_time >= self.SPEED_UPDATE_INTERVAL:
             self._last_speed_update_time = now
             self._update_speed()
 
-    def _send_nav_goal(self, x: float, y: float, z: float, yaw: float) -> None:
+    def _send_nav_goal(self, x: float, y: float, z: float, yaw: float, enable_yaw: bool = False) -> None:
         try:
             usv_num = int(self.usv_id.split('_')[-1])
         except (ValueError, IndexError):
@@ -567,7 +496,7 @@ class FormationFollowerNode(Node):
         goal.target_pose.pose.orientation.w = math.cos(yaw / 2.0)
         goal.target_pose.pose.orientation.z = math.sin(yaw / 2.0)
 
-        goal.enable_yaw = False
+        goal.enable_yaw = bool(enable_yaw)
         goal.nav_mode = 0  # NAV_MODE_ASYNC
         goal.sync_timeout = 0.0
         goal.arrival_quality_threshold = 0.8

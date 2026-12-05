@@ -31,6 +31,7 @@ from PyQt5.QtCore import Qt, QSize, pyqtSignal
 from PyQt5.QtGui import QPainter, QColor, QFont, QPen, QBrush
 
 from .formation_controller import FormationType, FormationController
+from .i18n import is_english, t as _i18n_t
 from .style_manager import is_dark_theme
 
 
@@ -83,7 +84,7 @@ class FormationPreviewWidget(QWidget):
             # 无数据提示
             painter.setPen(QColor(100, 100, 100) if is_dark_theme() else QColor(150, 150, 150))
             painter.setFont(QFont("Arial", 12))
-            painter.drawText(self.rect(), Qt.AlignCenter, "请先配置编队")
+            painter.drawText(self.rect(), Qt.AlignCenter, _i18n_t("请先配置编队", "Configure formation first"))
             return
 
         # 计算缩放
@@ -125,7 +126,7 @@ class FormationPreviewWidget(QWidget):
         # 标注方向
         painter.setFont(QFont("Arial", 8))
         painter.setPen(_arrow_color)
-        painter.drawText(int(cx + 5), max(10, int(cy - 42)), "航向")
+        painter.drawText(int(cx + 5), max(10, int(cy - 42)), _i18n_t("航向", "Heading"))
 
         # 绘制USV
         for idx, (px, py) in enumerate(self._positions):
@@ -169,7 +170,7 @@ class FormationPreviewWidget(QWidget):
             _name_color = QColor(180, 180, 200) if is_dark_theme() else QColor(60, 60, 80)
             painter.setPen(_name_color)
             painter.setFont(QFont("Arial", 11, QFont.Bold))
-            painter.drawText(10, 22, f"队形: {self._formation_name}")
+            painter.drawText(10, 22, _i18n_t(f"队形: {self._formation_name}", f"Shape: {self._formation_name}"))
 
 
 class FormationDialog(QDialog):
@@ -196,6 +197,38 @@ class FormationDialog(QDialog):
         FormationType.DIAMOND: "菱形 (Diamond)",
         FormationType.TRIANGLE: "三角形 (Triangle)",
         FormationType.ESCORT: "护卫队形 (Escort)",
+        FormationType.MOTHERSHIP_ESCORT: "母舰立体护航 (3D双层)",
+        FormationType.SKY_WATER_MIRROR: "天地镜像 (海空对称)",
+        FormationType.HELIX_3D: "3D螺旋阶梯 (Helix)",
+        FormationType.CROWN_3D: "立体皇冠 (Crown)",
+    }
+
+    FORMATION_TYPE_NAMES_EN = {
+        FormationType.V_SHAPE: "V-Shape",
+        FormationType.LINE: "Line (Lateral)",
+        FormationType.COLUMN: "Column (Trail)",
+        FormationType.S_SHAPE: "S-Shape",
+        FormationType.DIAMOND: "Diamond",
+        FormationType.TRIANGLE: "Triangle",
+        FormationType.ESCORT: "Escort",
+        FormationType.MOTHERSHIP_ESCORT: "Mothership 3D Escort",
+        FormationType.SKY_WATER_MIRROR: "Sky-Water Mirror",
+        FormationType.HELIX_3D: "3D Helix",
+        FormationType.CROWN_3D: "3D Crown",
+    }
+
+    YAW_MODE_NAMES = {
+        0: "跟随领队航向",
+        1: "面向中心 (Inward)",
+        2: "背向中心 (Outward)",
+        3: "公转切线 (Tangent)",
+    }
+
+    YAW_MODE_NAMES_EN = {
+        0: "Follow Leader Heading",
+        1: "Face Center (Inward)",
+        2: "Face Outward",
+        3: "Orbit Tangent",
     }
 
     def __init__(self, usv_cluster_list, parent=None):
@@ -227,6 +260,9 @@ class FormationDialog(QDialog):
         self._setup_ui()
         self._connect_signals()
         self._add_group()  # 默认创建一个编队组
+        from gs_gui.i18n import apply_widget_tree_language, t
+        self.setWindowTitle(t("多编队配置", "Multi-Formation Configuration"))
+        apply_widget_tree_language(self)
 
     def _setup_ui(self):
         """构建 UI"""
@@ -290,7 +326,8 @@ class FormationDialog(QDialog):
         formation_layout = QHBoxLayout(formation_group)
         formation_layout.addWidget(QLabel("队形:"))
         self.formation_combo = QComboBox()
-        for ft, name in self.FORMATION_TYPE_NAMES.items():
+        fmt_names = self.FORMATION_TYPE_NAMES_EN if is_english() else self.FORMATION_TYPE_NAMES
+        for ft, name in fmt_names.items():
             self.formation_combo.addItem(name, ft)
         formation_layout.addWidget(self.formation_combo, 1)
         config_layout.addWidget(formation_group)
@@ -309,11 +346,59 @@ class FormationDialog(QDialog):
 
         spacing_layout.addWidget(QLabel("左右间距 (m):"), 1, 0)
         self.spacing_cross_spin = QDoubleSpinBox()
-        self.spacing_cross_spin.setRange(0.3, 20.0)
+        self.spacing_cross_spin.setRange(0.3, 40.0)
         self.spacing_cross_spin.setValue(1.0)
-        self.spacing_cross_spin.setSingleStep(0.1)
+        self.spacing_cross_spin.setSingleStep(0.5)
         self.spacing_cross_spin.setDecimals(2)
         spacing_layout.addWidget(self.spacing_cross_spin, 1, 1)
+
+        spacing_layout.addWidget(QLabel("垂直分层间距 (m):"), 2, 0)
+        self.spacing_vertical_spin = QDoubleSpinBox()
+        self.spacing_vertical_spin.setRange(-15.0, 15.0)
+        self.spacing_vertical_spin.setValue(0.0)
+        self.spacing_vertical_spin.setSingleStep(0.5)
+        self.spacing_vertical_spin.setDecimals(2)
+        self.spacing_vertical_spin.setToolTip("3D立体编队高度分层差（2D水面船自动忽略）")
+        spacing_layout.addWidget(self.spacing_vertical_spin, 2, 1)
+
+        spacing_layout.addWidget(QLabel("平滑变阵时长 (s):"), 3, 0)
+        self.morph_duration_spin = QDoubleSpinBox()
+        self.morph_duration_spin.setRange(0.0, 30.0)
+        self.morph_duration_spin.setValue(5.0)
+        self.morph_duration_spin.setSingleStep(1.0)
+        self.morph_duration_spin.setDecimals(1)
+        spacing_layout.addWidget(self.morph_duration_spin, 3, 1)
+
+        spacing_layout.addWidget(QLabel("公转角速度 (rad/s):"), 4, 0)
+        self.orbit_vel_spin = QDoubleSpinBox()
+        self.orbit_vel_spin.setRange(-1.0, 1.0)
+        self.orbit_vel_spin.setValue(0.0)
+        self.orbit_vel_spin.setSingleStep(0.05)
+        self.orbit_vel_spin.setDecimals(2)
+        spacing_layout.addWidget(self.orbit_vel_spin, 4, 1)
+
+        spacing_layout.addWidget(QLabel("呼吸伸缩振幅 (比例):"), 5, 0)
+        self.breathing_amp_spin = QDoubleSpinBox()
+        self.breathing_amp_spin.setRange(0.0, 0.5)
+        self.breathing_amp_spin.setValue(0.0)
+        self.breathing_amp_spin.setSingleStep(0.05)
+        self.breathing_amp_spin.setDecimals(2)
+        spacing_layout.addWidget(self.breathing_amp_spin, 5, 1)
+
+        spacing_layout.addWidget(QLabel("3D波浪振幅 (m):"), 6, 0)
+        self.wave_3d_amp_spin = QDoubleSpinBox()
+        self.wave_3d_amp_spin.setRange(0.0, 5.0)
+        self.wave_3d_amp_spin.setValue(0.0)
+        self.wave_3d_amp_spin.setSingleStep(0.2)
+        self.wave_3d_amp_spin.setDecimals(2)
+        spacing_layout.addWidget(self.wave_3d_amp_spin, 6, 1)
+
+        spacing_layout.addWidget(QLabel("航向演绎:"), 7, 0)
+        self.yaw_mode_combo = QComboBox()
+        ym_names = self.YAW_MODE_NAMES_EN if is_english() else self.YAW_MODE_NAMES
+        for ym, yname in ym_names.items():
+            self.yaw_mode_combo.addItem(yname, ym)
+        spacing_layout.addWidget(self.yaw_mode_combo, 7, 1)
 
         config_layout.addWidget(spacing_group)
 
@@ -427,7 +512,7 @@ class FormationDialog(QDialog):
             return
 
         group = {
-            'group_id': f'编队组 {len(self._groups) + 1}',
+            'group_id': _i18n_t(f'编队组 {len(self._groups) + 1}', f'Group {len(self._groups) + 1}'),
             'leader_id': available[0],
             'follower_ids': list(available[1:]),
             'formation_type': 0,
@@ -471,8 +556,9 @@ class FormationDialog(QDialog):
     def _update_tab_labels(self):
         """更新所有标签页标题编号"""
         for i in range(len(self._groups)):
-            self._groups[i]['group_id'] = f'编队组 {i + 1}'
-            self.group_tab_bar.setTabText(i, f'编队组 {i + 1}')
+            gid = _i18n_t(f'编队组 {i + 1}', f'Group {i + 1}')
+            self._groups[i]['group_id'] = gid
+            self.group_tab_bar.setTabText(i, gid)
 
     def _on_tab_changed(self, index):
         """标签页切换事件"""
@@ -501,6 +587,13 @@ class FormationDialog(QDialog):
         g['formation_type'] = int(data) if data is not None else 0
         g['spacing_along'] = round(self.spacing_along_spin.value(), 2)
         g['spacing_cross'] = round(self.spacing_cross_spin.value(), 2)
+        g['spacing_vertical'] = round(self.spacing_vertical_spin.value(), 2)
+        g['morph_duration'] = round(self.morph_duration_spin.value(), 1)
+        g['orbit_angular_vel'] = round(self.orbit_vel_spin.value(), 2)
+        g['breathing_amp'] = round(self.breathing_amp_spin.value(), 2)
+        g['wave_3d_amp'] = round(self.wave_3d_amp_spin.value(), 2)
+        ym_data = self.yaw_mode_combo.currentData()
+        g['yaw_mode'] = int(ym_data) if ym_data is not None else 0
 
     def _load_current_group(self):
         """加载当前组数据到编辑控件"""
@@ -545,9 +638,19 @@ class FormationDialog(QDialog):
                     self.formation_combo.setCurrentIndex(i)
                     break
 
-            # --- 间距 ---
+            # --- 间距与3D动态算子 ---
             self.spacing_along_spin.setValue(g.get('spacing_along', 1.0))
             self.spacing_cross_spin.setValue(g.get('spacing_cross', 1.0))
+            self.spacing_vertical_spin.setValue(g.get('spacing_vertical', 0.0))
+            self.morph_duration_spin.setValue(g.get('morph_duration', 5.0))
+            self.orbit_vel_spin.setValue(g.get('orbit_angular_vel', 0.0))
+            self.breathing_amp_spin.setValue(g.get('breathing_amp', 0.0))
+            self.wave_3d_amp_spin.setValue(g.get('wave_3d_amp', 0.0))
+            ym = g.get('yaw_mode', 0)
+            for i in range(self.yaw_mode_combo.count()):
+                if self.yaw_mode_combo.itemData(i) == ym:
+                    self.yaw_mode_combo.setCurrentIndex(i)
+                    break
 
 
         finally:
@@ -678,6 +781,7 @@ class FormationDialog(QDialog):
         type_names = {
             0: "人字形", 1: "横排一字形", 2: "菱形", 3: "三角形",
             4: "纵列一字形", 5: "S形", 6: "护卫",
+            7: "母舰立体护航", 8: "天地镜像", 9: "3D螺旋阶梯", 10: "立体皇冠",
         }
         group_configs = []
         summary_lines = []
@@ -690,6 +794,12 @@ class FormationDialog(QDialog):
                 'formation_type': g.get('formation_type', 0),
                 'spacing_along': round(g.get('spacing_along', 1.0), 2),
                 'spacing_cross': round(g.get('spacing_cross', 1.0), 2),
+                'spacing_vertical': round(g.get('spacing_vertical', 0.0), 2),
+                'morph_duration': round(g.get('morph_duration', 5.0), 1),
+                'orbit_angular_vel': round(g.get('orbit_angular_vel', 0.0), 2),
+                'breathing_amp': round(g.get('breathing_amp', 0.0), 2),
+                'wave_3d_amp': round(g.get('wave_3d_amp', 0.0), 2),
+                'yaw_mode': int(g.get('yaw_mode', 0)),
                 'update_rate': update_rate,
                 'leader_timeout': leader_timeout,
                 'follower_speed': follower_speed,

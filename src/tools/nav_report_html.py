@@ -675,6 +675,8 @@ def extract_report_data(data: list, header_info: dict) -> dict:
         'pose_x': [data[i]['pose_x'] for i in range(0, len(data), step)],
         'pose_y': [data[i]['pose_y'] for i in range(0, len(data), step)],
         'pose_z': [round(float(data[i].get('pose_z', 0) or 0), 3) for i in range(0, len(data), step)],
+        'roll_deg': [round(float(data[i].get('pose_roll_deg', 0) or 0), 1) for i in range(0, len(data), step)],
+        'pitch_deg': [round(float(data[i].get('pose_pitch_deg', 0) or 0), 1) for i in range(0, len(data), step)],
         'target_z': [round(float(data[i].get('target_z', 0) or 0), 3) for i in range(0, len(data), step)],
         'vz': [round(float(data[i].get('velocity_vz', 0) or 0), 3) for i in range(0, len(data), step)],
         'cmd_vz': [round(float(data[i].get('cmd_vz', data[i].get('rl_cmd_vz', 0)) or 0), 3) for i in range(0, len(data), step)],
@@ -824,8 +826,8 @@ def _shift_ts(ts: dict, offset: float) -> dict:
 
 # ─── 公开接口 ──────────────────────────────────────────────────
 
-def generate_multi_html_report(all_report_data: list, output_path: Path, title: str = ''):
-    """生成多载具异构 2D/3D 对比交互式 HTML 报告 (v21)"""
+def generate_multi_html_report(all_report_data: list, output_path: Path, title: str = '', lang: str = 'zh'):
+    """生成多载具异构 2D/3D 对比交互式 HTML 报告 (v21, 支持中英文双语)"""
     if not all_report_data:
         return None
 
@@ -930,7 +932,12 @@ def generate_multi_html_report(all_report_data: list, output_path: Path, title: 
             'info': rd['info'],
         }
 
-    report_title = title or f'异构集群多载具导航分析报告 ({fleet_summary_str})'
+    norm_lang = 'en' if str(lang or 'zh').lower().startswith('en') else 'zh'
+    report_title = title or (
+        f'Heterogeneous Swarm Navigation Report ({fleet_summary_str})'
+        if norm_lang == 'en'
+        else f'异构集群多载具导航分析报告 ({fleet_summary_str})'
+    )
 
     html = _build_html(
         report_title, fleet_summary_str, now, n_usv,
@@ -940,6 +947,7 @@ def generate_multi_html_report(all_report_data: list, output_path: Path, title: 
         _safe_json(all_per_goal),
         _safe_json(all_summaries),
         _safe_json(encounters),
+        init_lang=norm_lang,
     )
 
     html_path = output_path / 'report.html'
@@ -947,23 +955,30 @@ def generate_multi_html_report(all_report_data: list, output_path: Path, title: 
     return html_path
 
 
-def generate_html_report(report_data: dict, output_path: Path, csv_name: str = ''):
+def generate_html_report(report_data: dict, output_path: Path, csv_name: str = '', lang: str = 'zh'):
     """兼容单文件模式"""
     report_data['csv_name'] = csv_name
+    norm_lang = 'en' if str(lang or 'zh').lower().startswith('en') else 'zh'
+    title = (
+        f"Heterogeneous Navigation Report - {report_data['info']['usv_id']}"
+        if norm_lang == 'en'
+        else f"异构导航分析报告 - {report_data['info']['usv_id']}"
+    )
     return generate_multi_html_report(
         [report_data], output_path,
-        title=f"异构导航分析报告 - {report_data['info']['usv_id']}")
+        title=title, lang=norm_lang)
 
 
 # ─── HTML 模板构建 ─────────────────────────────────────────────
 
 def _build_html(report_title, fleet_summary_str, now, n_usv, usv_list_json,
                 all_ts_json, all_targets_json, all_per_goal_json,
-                all_summaries_json, encounters_json='[]'):
+                all_summaries_json, encounters_json='[]', init_lang='zh'):
     # 使用原始字符串拼接避免 f-string 中 JS 大括号冲突
     # 所有 { } 在 f-string 中需要 {{ }}
+    html_lang_attr = 'en' if init_lang == 'en' else 'zh-CN'
     return f'''<!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="{html_lang_attr}">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -1178,6 +1193,14 @@ body {{
 }}
 .sound-toggle:hover {{ transform:scale(1.1); box-shadow:0 0 20px var(--glow); }}
 .sound-toggle.muted {{ border-color:#666; color:#666; }}
+.lang-toggle-btn {{
+  position:absolute; top:14px; right:18px; z-index:20;
+  padding:5px 12px; border-radius:16px;
+  background:rgba(17,24,39,0.78); border:1px solid var(--accent);
+  color:var(--accent); font-size:0.78rem; font-weight:700;
+  cursor:pointer; transition:all 0.2s; backdrop-filter:blur(8px);
+}}
+.lang-toggle-btn:hover {{ background:rgba(100,255,218,0.18); box-shadow:0 0 12px var(--glow); }}
 .reading-guide {{
   background:rgba(255,253,231,0.06); border:1px solid rgba(255,215,64,0.2);
   border-radius:10px; padding:12px 16px; margin:14px 0; font-size:0.75rem;
@@ -1202,6 +1225,7 @@ body {{
 <body>
 
 <div class="banner">
+  <button id="btn-lang-toggle" class="lang-toggle-btn" onclick="toggleReportLang()">🌐 EN / 中文</button>
   <h1>💠 {report_title}</h1>
   <div class="subtitle">{n_usv} 架/艘参演载具 · {fleet_summary_str} · PX4 uXRCE-DDS + 2D/3D 异构 RL 进化版 · 生成时间 {now}</div>
 </div>
@@ -1262,14 +1286,14 @@ body {{
 </div>
 
 <div class="section" id="s4">
-  <div class="section-title"><span class="num">4</span> 2D 动态路径回放（含原始航线基准 & 实时近距标尺）</div>
+  <div class="section-title"><span class="num">4</span> 2D / 3D 交互式动态路径回放（含高度投影 & 3D 椭球包络）</div>
   <div class="replay-container">
     <div class="replay-canvas-wrap">
       <canvas id="replay-canvas"></canvas>
       <div class="replay-toggle-corner" id="replay-toggle-corner"></div>
     </div>
     <div class="replay-info" id="replay-info"></div>
-    <div class="replay-controls">
+    <div class="replay-controls" style="flex-wrap:wrap;gap:6px;">
       <button onclick="replayRestart()" title="重新开始">⏮</button>
       <button id="btn-play" onclick="replayToggle()" title="播放/暂停 (空格键)">▶</button>
       <button onclick="replaySlower()" title="减速">⏪</button>
@@ -1279,14 +1303,24 @@ body {{
         <div class="fill" id="replay-fill" style="width:0%"></div>
       </div>
       <span class="time-display" id="replay-time">0.0s / 0.0s</span>
-      <button id="btn-plan-route" class="active" onclick="togglePlannedRoute()" title="显示/隐藏原始规划航线基准" style="margin-left:6px;font-size:12px;padding:3px 9px;">📐 原始航线</button>
+      <button id="btn-view-3d" onclick="toggleReplay3D()" title="切换 2D 俯视 / 3D 自由透视视角" style="margin-left:6px;font-size:12px;padding:3px 9px;">🌐 3D视角</button>
+      <span id="replay-3d-tools" style="display:none;align-items:center;gap:4px;">
+        <button id="btn-3d-pan-mode" onclick="toggle3DDragMode()" title="切换左键交互模式：旋转视角 / 平移画面（避免与浏览器右键手势冲突）" style="font-size:11px;padding:2px 7px;">🔄 旋转</button>
+        <button onclick="setCamPreset('iso')" title="等轴测 3D 视角" style="font-size:11px;padding:2px 7px;">等轴</button>
+        <button onclick="setCamPreset('sideX')" title="X-Z 侧视剖面" style="font-size:11px;padding:2px 7px;">侧视X</button>
+        <button onclick="setCamPreset('sideY')" title="Y-Z 侧视剖面" style="font-size:11px;padding:2px 7px;">侧视Y</button>
+        <button onclick="setCamPreset('top')" title="高空俯视" style="font-size:11px;padding:2px 7px;">俯视</button>
+        <button id="btn-envelope" class="active" onclick="toggleEnvelope3D()" title="显示/隐藏 3D 椭球安全包络" style="font-size:11px;padding:2px 7px;">🛡️ 包络</button>
+        <button id="btn-shadow" class="active" onclick="toggleShadow3D()" title="显示/隐藏地面投影与高度杆" style="font-size:11px;padding:2px 7px;">📍 投影</button>
+      </span>
+      <button id="btn-plan-route" class="active" onclick="togglePlannedRoute()" title="显示/隐藏原始规划航线基准" style="font-size:12px;padding:3px 9px;">📐 原始航线</button>
       <button id="btn-goal-labels" onclick="toggleGoalLabels()" title="显示/隐藏目标点ID" style="font-size:12px;padding:3px 9px;">🏷️ 航点ID</button>
     </div>
   </div>
   <div class="reading-guide">
-    <strong>🎬 动态回放增强功能：</strong>支持键盘 <strong>空格</strong> 播放/暂停、<strong>← / →</strong> 快退/快进 2 秒。<br>
-    • <strong>📐 原始航线</strong>（默认开启）：以半透明长虚线绘制规划航点间的理想基准弦线，直观检验转弯弧度是否圆润、出弯是否偏离原始航线<br>
-    • <strong>近距实时标尺</strong>：当任意两船间距进入 <strong>&lt;1.6m</strong> 时自动连线并实时显示精确米数（绿 ≥0.75m / 黄 0.45–0.75m / 红 &lt;0.45m），水面无独立日志的静止船亦自动显影
+    <strong>🎬 2D / 3D 动态回放增强功能：</strong>支持键盘 <strong>空格</strong> 播放/暂停、<strong>← / →</strong> 快退/快进 2 秒；<strong>3D 模式</strong>支持<strong>左键拖拽旋转</strong>、<strong>滚轮缩放</strong>、<strong>中键 / Shift+左键 / 切换✋平移按钮</strong> 平移画面（不使用右键，避免触发浏览器返回手势）、<strong>双击复位</strong>。<br>
+    • <strong>🌐 3D 空间透视</strong>：含 3D 立体轨迹、地面阴影投影线、垂直高度杆与 Z 轴标尺，直观还原 3D 错层避让与异构机架姿态（飞行球 / 海豚翻滚 / 飞艇 / 水面艇）<br>
+    • <strong>🛡️ 3D 椭球包络 & 近距标尺</strong>：实时绘制各载具三轴安全包络线框与近距 3D 连线（绿 E≥1.0x / 黄 0.70–1.0x / 红 E&lt;0.70x），点击下方 CPA 表格行可直接跳转复盘
   </div>
 </div>
 
@@ -2175,12 +2209,120 @@ function drawDistance() {{
   }},cfg);
 }}
 
-// ═══ 路径重放引擎 ═══
+// ═══ 路径重放引擎 (2D 俯视 + 3D 透视双模) ═══
 let replayState = {{
   playing:false, speed:1.0, currentTime:0, maxTime:0,
   lastFrame:0, animId:null, goalReachedFlags:{{}}, goalReachedTime:{{}},
-  _prevGoals:{{}}, showGoalLabels:false, showPlannedRoute:true
+  _prevGoals:{{}}, showGoalLabels:false, showPlannedRoute:true,
+  viewMode:'2d', showEnvelope:true, showShadow:true, dragMode:'orbit',
+  cam:{{ azim:-0.72, elev:0.50, zoom:1.0, panX:0, panY:0, zScale:1.6 }},
+  _drag:null
 }};
+
+function syncReplay3DUI() {{
+  const is3d = replayState.viewMode === '3d';
+  const btn = document.getElementById('btn-view-3d');
+  const tools = document.getElementById('replay-3d-tools');
+  const panBtn = document.getElementById('btn-3d-pan-mode');
+  const canvas = document.getElementById('replay-canvas');
+  if(btn) {{
+    btn.classList.toggle('active', is3d);
+    btn.textContent = is3d ? '🌐 3D视角 ✓' : '🗺️ 2D视角';
+  }}
+  if(tools) tools.style.display = is3d ? 'inline-flex' : 'none';
+  if(panBtn) {{
+    const isPan = replayState.dragMode === 'pan';
+    panBtn.classList.toggle('active', isPan);
+    panBtn.textContent = isPan ? '✋ 平移' : '🔄 旋转';
+  }}
+  if(canvas) canvas.style.cursor = is3d ? (replayState.dragMode === 'pan' ? 'move' : 'grab') : 'default';
+}}
+
+function toggle3DDragMode() {{
+  initAudio(); sfxClick();
+  replayState.dragMode = (replayState.dragMode === 'pan') ? 'orbit' : 'pan';
+  syncReplay3DUI();
+}}
+
+function toggleReplay3D() {{
+  initAudio(); sfxClick();
+  replayState.viewMode = (replayState.viewMode === '3d') ? '2d' : '3d';
+  syncReplay3DUI();
+  renderReplayFrame();
+}}
+
+function setCamPreset(preset) {{
+  initAudio(); sfxClick();
+  replayState.viewMode = '3d';
+  replayState.cam.panX = 0; replayState.cam.panY = 0; replayState.cam.zoom = 1.0;
+  if(preset === 'iso') {{ replayState.cam.azim = -0.72; replayState.cam.elev = 0.50; }}
+  else if(preset === 'sideX') {{ replayState.cam.azim = 0.0; replayState.cam.elev = 0.10; }}
+  else if(preset === 'sideY') {{ replayState.cam.azim = -Math.PI/2; replayState.cam.elev = 0.10; }}
+  else if(preset === 'top') {{ replayState.cam.azim = -Math.PI/2; replayState.cam.elev = 1.48; }}
+  syncReplay3DUI();
+  renderReplayFrame();
+}}
+
+function toggleEnvelope3D() {{
+  initAudio(); sfxClick();
+  replayState.showEnvelope = !replayState.showEnvelope;
+  const btn = document.getElementById('btn-envelope');
+  if(btn) btn.classList.toggle('active', replayState.showEnvelope);
+  renderReplayFrame();
+}}
+
+function toggleShadow3D() {{
+  initAudio(); sfxClick();
+  replayState.showShadow = !replayState.showShadow;
+  const btn = document.getElementById('btn-shadow');
+  if(btn) btn.classList.toggle('active', replayState.showShadow);
+  renderReplayFrame();
+}}
+
+function initReplay3DMouse() {{
+  const canvas = document.getElementById('replay-canvas');
+  if(!canvas || canvas._has3DMouse) return;
+  canvas._has3DMouse = true;
+  canvas.addEventListener('mousedown', e => {{
+    if(replayState.viewMode !== '3d') return;
+    // 不响应右键(button===2)，避免与浏览器返回/鼠标手势冲突；支持中键、Shift+左键或切换✋平移模式
+    if(e.button === 2) return;
+    if(e.button === 1) e.preventDefault();
+    const isPan = (e.button === 1) || e.shiftKey || (replayState.dragMode === 'pan');
+    replayState._drag = {{ mode: isPan ? 'pan' : 'orbit', x:e.clientX, y:e.clientY }};
+    canvas.style.cursor = isPan ? 'move' : 'grabbing';
+  }});
+  window.addEventListener('mousemove', e => {{
+    if(!replayState._drag || replayState.viewMode !== '3d') return;
+    const dx = e.clientX - replayState._drag.x;
+    const dy = e.clientY - replayState._drag.y;
+    replayState._drag.x = e.clientX; replayState._drag.y = e.clientY;
+    if(replayState._drag.mode === 'orbit') {{
+      replayState.cam.azim += dx * 0.008;
+      replayState.cam.elev = Math.max(0.05, Math.min(1.53, replayState.cam.elev + dy * 0.007));
+    }} else {{
+      replayState.cam.panX += dx;
+      replayState.cam.panY += dy;
+    }}
+    renderReplayFrame();
+  }});
+  window.addEventListener('mouseup', () => {{
+    if(replayState._drag) {{
+      replayState._drag = null;
+      if(replayState.viewMode === '3d') canvas.style.cursor = (replayState.dragMode === 'pan') ? 'move' : 'grab';
+    }}
+  }});
+  canvas.addEventListener('wheel', e => {{
+    if(replayState.viewMode !== '3d') return;
+    e.preventDefault();
+    const factor = e.deltaY < 0 ? 1.12 : 0.89;
+    replayState.cam.zoom = Math.max(0.35, Math.min(4.5, replayState.cam.zoom * factor));
+    renderReplayFrame();
+  }}, {{passive:false}});
+  canvas.addEventListener('dblclick', () => {{
+    if(replayState.viewMode === '3d') setCamPreset('iso');
+  }});
+}}
 
 // Catmull-Rom 样条插值: 四点 p0,p1,p2,p3, 参数 t∈[0,1]
 function catmull(p0,p1,p2,p3,t) {{
@@ -2286,66 +2428,80 @@ function getReplayData() {{
 }}
 
 // 去除GPS量化重复点，只保留位置有变化的关键帧
-// 返回 {{t:[],x:[],y:[],yaw:[]}} — 用于重放插值
+// 返回 {{t:[],x:[],y:[],z:[],yaw:[],roll:[],pitch:[]}} — 用于 2D/3D 重放插值
 function buildSmoothPath(ts) {{
   const EPS=0.0005; // 位移阈值(m)
-  const pt=[{{t:ts.time[0],x:ts.pose_x[0],y:ts.pose_y[0],yaw:ts.yaw_deg[0]||0}}];
+  const zAt = i => (ts.pose_z && ts.pose_z[i] !== undefined) ? ts.pose_z[i] : 0;
+  const rAt = i => (ts.roll_deg && ts.roll_deg[i] !== undefined) ? ts.roll_deg[i] : 0;
+  const pAt = i => (ts.pitch_deg && ts.pitch_deg[i] !== undefined) ? ts.pitch_deg[i] : 0;
+  const pt=[{{t:ts.time[0],x:ts.pose_x[0],y:ts.pose_y[0],z:zAt(0),yaw:ts.yaw_deg[0]||0,roll:rAt(0),pitch:pAt(0)}}];
   for(let i=1;i<ts.time.length;i++) {{
-    const dx=ts.pose_x[i]-pt[pt.length-1].x;
-    const dy=ts.pose_y[i]-pt[pt.length-1].y;
-    if(dx*dx+dy*dy>EPS*EPS) {{
-      pt.push({{t:ts.time[i],x:ts.pose_x[i],y:ts.pose_y[i],yaw:ts.yaw_deg[i]||0}});
+    const lastP = pt[pt.length-1];
+    const dx=ts.pose_x[i]-lastP.x, dy=ts.pose_y[i]-lastP.y, dz=zAt(i)-lastP.z;
+    if(dx*dx+dy*dy+dz*dz>EPS*EPS) {{
+      pt.push({{t:ts.time[i],x:ts.pose_x[i],y:ts.pose_y[i],z:zAt(i),yaw:ts.yaw_deg[i]||0,roll:rAt(i),pitch:pAt(i)}});
     }}
   }}
   // 确保末尾点
   const last=ts.time.length-1;
   if(pt[pt.length-1].t<ts.time[last]) {{
-    pt.push({{t:ts.time[last],x:ts.pose_x[last],y:ts.pose_y[last],yaw:ts.yaw_deg[last]||0}});
+    pt.push({{t:ts.time[last],x:ts.pose_x[last],y:ts.pose_y[last],z:zAt(last),yaw:ts.yaw_deg[last]||0,roll:rAt(last),pitch:pAt(last)}});
   }}
-  return {{t:pt.map(p=>p.t),x:pt.map(p=>p.x),y:pt.map(p=>p.y),yaw:pt.map(p=>p.yaw)}};
+  return {{
+    t:pt.map(p=>p.t), x:pt.map(p=>p.x), y:pt.map(p=>p.y), z:pt.map(p=>p.z),
+    yaw:pt.map(p=>p.yaw), roll:pt.map(p=>p.roll), pitch:pt.map(p=>p.pitch)
+  }};
 }}
 
-// 在平滑路径上查找时间t对应的位置 (Catmull-Rom 插值)
+// 在平滑路径上查找时间t对应的 3D 位姿 (Catmull-Rom 插值)
 function sampleSmoothPos(sp,t) {{
   if(!sp||sp.t.length<2) return null;
-  // 二分查找
   let lo=0,hi=sp.t.length-1;
   while(lo<hi-1) {{ const m=(lo+hi)>>1; if(sp.t[m]<=t) lo=m; else hi=m; }}
   const idx=lo;
-  if(idx>=sp.t.length-1) return {{x:sp.x[idx],y:sp.y[idx],yaw:sp.yaw[idx]*Math.PI/180}};
+  const deg=Math.PI/180;
+  if(idx>=sp.t.length-1) {{
+    return {{x:sp.x[idx],y:sp.y[idx],z:sp.z[idx]||0,yaw:sp.yaw[idx]*deg,roll:(sp.roll[idx]||0)*deg,pitch:(sp.pitch[idx]||0)*deg}};
+  }}
   const dt=sp.t[idx+1]-sp.t[idx];
-  if(dt<1e-6) return {{x:sp.x[idx],y:sp.y[idx],yaw:sp.yaw[idx]*Math.PI/180}};
+  if(dt<1e-6) {{
+    return {{x:sp.x[idx],y:sp.y[idx],z:sp.z[idx]||0,yaw:sp.yaw[idx]*deg,roll:(sp.roll[idx]||0)*deg,pitch:(sp.pitch[idx]||0)*deg}};
+  }}
   const f=Math.max(0,Math.min(1,(t-sp.t[idx])/dt));
-  // Catmull-Rom 4点
   const i0=Math.max(0,idx-1), i2=idx+1, i3=Math.min(sp.t.length-1,idx+2);
   const cx=catmull(sp.x[i0],sp.x[idx],sp.x[i2],sp.x[i3],f);
   const cy=catmull(sp.y[i0],sp.y[idx],sp.y[i2],sp.y[i3],f);
-  // yaw 环绕插值
-  let y0=sp.yaw[idx], y1=sp.yaw[i2], dy=y1-y0;
-  if(dy>180) dy-=360; if(dy<-180) dy+=360;
-  const yaw=(y0+dy*f)*Math.PI/180;
-  return {{x:cx,y:cy,yaw:yaw}};
+  const cz=catmull(sp.z[i0]||0,sp.z[idx]||0,sp.z[i2]||0,sp.z[i3]||0,f);
+  const wrapInterp = (a, b) => {{ let d=b-a; if(d>180) d-=360; if(d<-180) d+=360; return (a+d*f)*deg; }};
+  return {{
+    x:cx, y:cy, z:cz,
+    yaw:wrapInterp(sp.yaw[idx]||0, sp.yaw[i2]||0),
+    roll:wrapInterp(sp.roll[idx]||0, sp.roll[i2]||0),
+    pitch:wrapInterp(sp.pitch[idx]||0, sp.pitch[i2]||0)
+  }};
 }}
 
-// 从邻居观测数据中采样给定时间t的位置 (线性插值)
+// 从邻居观测数据中采样给定时间t的位置 (3D 线性插值)
 function sampleNeighborPos(nb,t) {{
   if(!nb||!nb.time||nb.time.length<1) return null;
-  if(t<=nb.time[0]) return {{x:nb.x[0],y:nb.y[0],yaw:nb.yaw[0]*Math.PI/180}};
+  const nz = i => (nb.z && nb.z[i] !== undefined) ? nb.z[i] : 0;
+  if(t<=nb.time[0]) return {{x:nb.x[0],y:nb.y[0],z:nz(0),yaw:nb.yaw[0]*Math.PI/180}};
   if(t>=nb.time[nb.time.length-1]) {{
     const li=nb.time.length-1;
-    return {{x:nb.x[li],y:nb.y[li],yaw:nb.yaw[li]*Math.PI/180}};
+    return {{x:nb.x[li],y:nb.y[li],z:nz(li),yaw:nb.yaw[li]*Math.PI/180}};
   }}
   let lo=0,hi=nb.time.length-1;
   while(lo<hi-1){{ const m=(lo+hi)>>1; if(nb.time[m]<=t)lo=m; else hi=m; }}
   const dt=nb.time[lo+1]-nb.time[lo];
-  if(dt<1e-6) return {{x:nb.x[lo],y:nb.y[lo],yaw:nb.yaw[lo]*Math.PI/180}};
+  if(dt<1e-6) return {{x:nb.x[lo],y:nb.y[lo],z:nz(lo),yaw:nb.yaw[lo]*Math.PI/180}};
   const f=(t-nb.time[lo])/dt;
   const x=nb.x[lo]+(nb.x[lo+1]-nb.x[lo])*f;
   const y=nb.y[lo]+(nb.y[lo+1]-nb.y[lo])*f;
+  const z=nz(lo)+(nz(lo+1)-nz(lo))*f;
   let y0=nb.yaw[lo],y1=nb.yaw[lo+1],dy=y1-y0;
   if(dy>180)dy-=360; if(dy<-180)dy+=360;
   const yaw=(y0+dy*f)*Math.PI/180;
-  return {{x:x,y:y,yaw:yaw}};
+  return {{x:x,y:y,z:z,yaw:yaw}};
 }}
 
 // 在其他USV的邻船观测中查找某USV在时刻t的位置, 优先使用观测时间覆盖t的观察者
@@ -2569,6 +2725,11 @@ function renderReplayFrame() {{
     const pos=extPeerPos[nid];
     if(pos.x<minX)minX=pos.x; if(pos.x>maxX)maxX=pos.x;
     if(pos.y<minY)minY=pos.y; if(pos.y>maxY)maxY=pos.y;
+  }}
+
+  if(replayState.viewMode==='3d') {{
+    renderReplayFrame3D(ctx,w,h,data,t,extPeerPos,globalFadeTime,fadeDur,minX,maxX,minY,maxY);
+    return;
   }}
 
   let rx=(maxX-minX)||1, ry=(maxY-minY)||1;
@@ -2898,10 +3059,10 @@ function renderReplayFrame() {{
     if(bestPos) {{
       const[canX,canY]=toC(bestPos.x,bestPos.y);
       ctx.globalAlpha=0.55;
-      drawBoat(ctx,canX,canY,bestPos.yaw,ec,BOAT_SCALE);
+      drawBoat(ctx,canX,canY,bestPos.yaw,dSelf.usv.color,BOAT_SCALE);
       ctx.globalAlpha=0.75;
-      ctx.fillStyle=ec; ctx.font='bold 11px Inter,system-ui,sans-serif';
-      ctx.textAlign='center'; ctx.fillText(nid+'(静止)',canX,canY-BOAT_SCALE-4);
+      ctx.fillStyle=dSelf.usv.color; ctx.font='bold 11px Inter,system-ui,sans-serif';
+      ctx.textAlign='center'; ctx.fillText(dSelf.usv.id+'(静止)',canX,canY-BOAT_SCALE-4);
       ctx.globalAlpha=1.0;
     }}
   }});
@@ -2974,8 +3135,460 @@ function renderReplayFrame() {{
   ctx.fillText('t = '+t.toFixed(1)+'s  |  '+replayState.speed+'x',12,20);
 }}
 
+// ═══ 原生 Canvas 3D 透视渲染引擎（零外部依赖 · 60fps 离线可用）═══
+function rotateBody3D(lx,ly,lz,yaw,pitch,roll) {{
+  // ENU 机体 -> 世界: Rz(yaw) * Ry(pitch) * Rx(roll)
+  const cr=Math.cos(roll), sr=Math.sin(roll);
+  const cp=Math.cos(pitch), sp=Math.sin(pitch);
+  const cy=Math.cos(yaw), sy=Math.sin(yaw);
+  // Rx(roll)
+  const y1 = ly*cr - lz*sr, z1 = ly*sr + lz*cr;
+  // Ry(pitch)
+  const x2 = lx*cp + z1*sp, z2 = -lx*sp + z1*cp;
+  // Rz(yaw)
+  return [x2*cy - y1*sy, x2*sy + y1*cy, z2];
+}}
+
+function drawEllipsoidWire3D(ctx,proj,cx,cy,cz,rxy,rz,color,alpha) {{
+  const seg=24;
+  ctx.save(); ctx.strokeStyle=color; ctx.lineWidth=1.1; ctx.globalAlpha=alpha;
+  // 赤道水平环 (XY)
+  ctx.beginPath();
+  for(let k=0;k<=seg;k++) {{
+    const a=k/seg*Math.PI*2;
+    const p=proj(cx+Math.cos(a)*rxy, cy+Math.sin(a)*rxy, cz);
+    if(k===0) ctx.moveTo(p[0],p[1]); else ctx.lineTo(p[0],p[1]);
+  }}
+  ctx.stroke();
+  // 经线环 1 (XZ)
+  ctx.beginPath();
+  for(let k=0;k<=seg;k++) {{
+    const a=k/seg*Math.PI*2;
+    const p=proj(cx+Math.cos(a)*rxy, cy, cz+Math.sin(a)*rz);
+    if(k===0) ctx.moveTo(p[0],p[1]); else ctx.lineTo(p[0],p[1]);
+  }}
+  ctx.stroke();
+  // 经线环 2 (YZ)
+  ctx.beginPath();
+  for(let k=0;k<=seg;k++) {{
+    const a=k/seg*Math.PI*2;
+    const p=proj(cx, cy+Math.cos(a)*rxy, cz+Math.sin(a)*rz);
+    if(k===0) ctx.moveTo(p[0],p[1]); else ctx.lineTo(p[0],p[1]);
+  }}
+  ctx.stroke();
+  ctx.restore();
+}}
+
+function drawVehicle3D(ctx,proj,cx,cy,cz,yaw,pitch,roll,vtype,color,scaleM) {{
+  const tr = (lx,ly,lz) => {{
+    const [wx,wy,wz] = rotateBody3D(lx*scaleM, ly*scaleM, lz*scaleM, yaw, pitch, roll);
+    return proj(cx+wx, cy+wy, cz+wz);
+  }};
+  const cP = proj(cx,cy,cz);
+  const vt = String(vtype||'usv_diff');
+  ctx.save();
+  if(vt==='vector_sphere'||vt==='flying_sphere') {{
+    // 3D 球体轮廓 + 赤道环 + 左右矢量杆 + 机头方向标
+    const rEdge = proj(cx+scaleM*0.65, cy, cz);
+    const rPx = Math.max(7, Math.min(28, Math.hypot(rEdge[0]-cP[0], rEdge[1]-cP[1])));
+    const grad = ctx.createRadialGradient(cP[0]-rPx*0.3, cP[1]-rPx*0.3, rPx*0.15, cP[0], cP[1], rPx);
+    grad.addColorStop(0, '#ffffff');
+    grad.addColorStop(0.35, color);
+    grad.addColorStop(1, 'rgba(13,17,23,0.85)');
+    ctx.beginPath(); ctx.arc(cP[0],cP[1],rPx,0,Math.PI*2);
+    ctx.fillStyle=grad; ctx.globalAlpha=0.92; ctx.fill();
+    ctx.strokeStyle='#fff'; ctx.lineWidth=1.2; ctx.stroke();
+    // 赤道环
+    ctx.beginPath();
+    for(let k=0;k<=20;k++) {{
+      const a=k/20*Math.PI*2;
+      const p=tr(Math.cos(a)*0.68, Math.sin(a)*0.68, 0);
+      if(k===0) ctx.moveTo(p[0],p[1]); else ctx.lineTo(p[0],p[1]);
+    }}
+    ctx.strokeStyle='rgba(255,255,255,0.65)'; ctx.lineWidth=1.1; ctx.stroke();
+    // 机头朝向箭头
+    const nose = tr(1.15, 0, 0);
+    ctx.beginPath(); ctx.moveTo(cP[0],cP[1]); ctx.lineTo(nose[0],nose[1]);
+    ctx.strokeStyle='#FF6E40'; ctx.lineWidth=2.4; ctx.stroke();
+    ctx.beginPath(); ctx.arc(nose[0],nose[1],3.2,0,Math.PI*2); ctx.fillStyle='#FF6E40'; ctx.fill();
+    // 左右赤道矢量推进舱短杆
+    const pL = tr(0, 0.85, 0), pR = tr(0, -0.85, 0);
+    ctx.beginPath(); ctx.moveTo(pL[0],pL[1]); ctx.lineTo(pR[0],pR[1]);
+    ctx.strokeStyle='#64FFDA'; ctx.lineWidth=2.0; ctx.stroke();
+  }} else if(vt==='bionic_dolphin'||vt==='bionic_airship') {{
+    // 流线型机身 + 左右胸鳍/尾翼（真实展现 roll 翻滚与 pitch 仰头）
+    const nose=tr(1.2,0,0), tail=tr(-1.1,0,0);
+    const finL=tr(0.15,0.75,-0.05), finR=tr(0.15,-0.75,-0.05);
+    const dorsal=tr(-0.1,0,0.45), tailL=tr(-1.15,0.48,0), tailR=tr(-1.15,-0.48,0);
+    // 机身主轮廓
+    ctx.beginPath();
+    ctx.moveTo(nose[0],nose[1]); ctx.lineTo(finL[0],finL[1]); ctx.lineTo(tail[0],tail[1]);
+    ctx.lineTo(finR[0],finR[1]); ctx.closePath();
+    ctx.fillStyle=color; ctx.globalAlpha=0.88; ctx.fill();
+    ctx.strokeStyle='#fff'; ctx.lineWidth=1.3; ctx.stroke();
+    // 水平尾鳍
+    ctx.beginPath();
+    ctx.moveTo(tail[0],tail[1]); ctx.lineTo(tailL[0],tailL[1]); ctx.lineTo(tailR[0],tailR[1]); ctx.closePath();
+    ctx.fillStyle=color; ctx.fill(); ctx.stroke();
+    // 背鳍/姿态指示杆（翻滚时清晰可见翻转方向）
+    ctx.beginPath(); ctx.moveTo(cP[0],cP[1]); ctx.lineTo(dorsal[0],dorsal[1]);
+    ctx.strokeStyle='#FFD740'; ctx.lineWidth=2.2; ctx.stroke();
+    ctx.beginPath(); ctx.arc(dorsal[0],dorsal[1],2.6,0,Math.PI*2); ctx.fillStyle='#FFD740'; ctx.fill();
+  }} else {{
+    // 水面艇 3D 船形
+    const bow=tr(0.95,0,0), stL=tr(-0.75,0.48,0), mid=tr(-0.3,0,0), stR=tr(-0.75,-0.48,0);
+    ctx.beginPath();
+    ctx.moveTo(bow[0],bow[1]); ctx.lineTo(stL[0],stL[1]); ctx.lineTo(mid[0],mid[1]); ctx.lineTo(stR[0],stR[1]);
+    ctx.closePath(); ctx.fillStyle=color; ctx.globalAlpha=0.92; ctx.fill();
+    ctx.strokeStyle='#fff'; ctx.lineWidth=1.3; ctx.stroke();
+  }}
+  ctx.restore();
+}}
+
+function renderReplayFrame3D(ctx,w,h,data,t,extPeerPos,globalFadeTime,fadeDur,minX,maxX,minY,maxY) {{
+  // 计算 Z 范围
+  let maxZ=3.0;
+  data.forEach(d=>{{
+    const pz=d.ts.pose_z||[];
+    for(let i=0;i<pz.length;i++) if(pz[i]>maxZ) maxZ=pz[i];
+    (d.targets||[]).forEach(tg=>{{ if((tg.z||0)>maxZ) maxZ=tg.z; }});
+  }});
+  maxZ = Math.ceil((maxZ + 1.0) / 1.0) * 1.0;
+
+  let rx=(maxX-minX)||10, ry=(maxY-minY)||10;
+  const pad=0.14;
+  minX-=rx*pad; maxX+=rx*pad; minY-=ry*pad; maxY+=ry*pad;
+  if(replayState._vp) {{
+    const k=0.08;
+    minX=replayState._vp.minX+(minX-replayState._vp.minX)*k;
+    maxX=replayState._vp.maxX+(maxX-replayState._vp.maxX)*k;
+    minY=replayState._vp.minY+(minY-replayState._vp.minY)*k;
+    maxY=replayState._vp.maxY+(maxY-replayState._vp.maxY)*k;
+  }}
+  replayState._vp={{minX,maxX,minY,maxY}};
+  rx=(maxX-minX)||10; ry=(maxY-minY)||10;
+  const cx0=(minX+maxX)/2, cy0=(minY+maxY)/2, cz0=maxZ*0.35;
+  const span=Math.max(rx,ry,10);
+
+  const cam=replayState.cam;
+  const az=cam.azim, el=cam.elev, zScale=cam.zScale||1.6;
+  const ca=Math.cos(az), sa=Math.sin(az), ce=Math.cos(el), se=Math.sin(el);
+  const baseScale = (Math.min(w,h)*0.78 / span) * cam.zoom;
+  const camDist = span * 2.4;
+  const ox = w/2 + cam.panX, oy = h*0.54 + cam.panY;
+
+  function proj(px,py,pz) {{
+    const dx = px - cx0, dy = py - cy0, dz = (pz - cz0) * zScale;
+    // 绕 Z 旋转 azim，再绕水平轴仰俯 elev
+    const x1 = dx*ca - dy*sa;
+    const y1 = dx*sa + dy*ca;
+    const y2 = y1*se + dz*ce;   // 屏幕向上
+    const depth = -y1*ce + dz*se; // 朝向相机为正
+    const persp = camDist / Math.max(span*0.35, camDist - depth);
+    return [ox + x1*baseScale*persp, oy - y2*baseScale*persp, depth, persp];
+  }}
+
+  // 1) Z=0 地面网格与坐标标注
+  const gs=Math.pow(10,Math.floor(Math.log10(span)))/2||2;
+  ctx.save();
+  ctx.lineWidth=0.7;
+  for(let gx=Math.ceil(minX/gs)*gs;gx<=maxX;gx+=gs) {{
+    const p0=proj(gx,minY,0), p1=proj(gx,maxY,0);
+    const isZ=Math.abs(gx)<1e-6;
+    ctx.strokeStyle=isZ?'rgba(100,255,218,0.28)':'rgba(255,255,255,0.06)';
+    ctx.beginPath(); ctx.moveTo(p0[0],p0[1]); ctx.lineTo(p1[0],p1[1]); ctx.stroke();
+    ctx.fillStyle=isZ?'rgba(100,255,218,0.75)':'rgba(255,255,255,0.32)';
+    ctx.font='9px Inter,system-ui,sans-serif'; ctx.textAlign='center';
+    ctx.fillText(gx.toFixed(0), p0[0], p0[1]+11);
+  }}
+  for(let gy=Math.ceil(minY/gs)*gs;gy<=maxY;gy+=gs) {{
+    const p0=proj(minX,gy,0), p1=proj(maxX,gy,0);
+    const isZ=Math.abs(gy)<1e-6;
+    ctx.strokeStyle=isZ?'rgba(100,255,218,0.28)':'rgba(255,255,255,0.06)';
+    ctx.beginPath(); ctx.moveTo(p0[0],p0[1]); ctx.lineTo(p1[0],p1[1]); ctx.stroke();
+    ctx.fillStyle=isZ?'rgba(100,255,218,0.75)':'rgba(255,255,255,0.32)';
+    ctx.font='9px Inter,system-ui,sans-serif'; ctx.textAlign='right';
+    ctx.fillText(gy.toFixed(0), p0[0]-5, p0[1]+3);
+  }}
+  // 地面外框 + Z 轴高度标尺柱
+  const c00=proj(minX,minY,0), c10=proj(maxX,minY,0), c11=proj(maxX,maxY,0), c01=proj(minX,maxY,0);
+  ctx.strokeStyle='rgba(100,255,218,0.22)'; ctx.lineWidth=1;
+  ctx.beginPath(); ctx.moveTo(c00[0],c00[1]); ctx.lineTo(c10[0],c10[1]); ctx.lineTo(c11[0],c11[1]); ctx.lineTo(c01[0],c01[1]); ctx.closePath(); ctx.stroke();
+  const zTop=proj(minX,minY,maxZ);
+  ctx.strokeStyle='rgba(100,255,218,0.45)'; ctx.lineWidth=1.2;
+  ctx.beginPath(); ctx.moveTo(c00[0],c00[1]); ctx.lineTo(zTop[0],zTop[1]); ctx.stroke();
+  const zStep = maxZ > 8 ? 2 : 1;
+  ctx.fillStyle='rgba(100,255,218,0.65)'; ctx.font='9px Inter,system-ui,sans-serif'; ctx.textAlign='right';
+  for(let gz=0;gz<=maxZ;gz+=zStep) {{
+    const zp=proj(minX,minY,gz);
+    ctx.beginPath(); ctx.moveTo(zp[0]-4,zp[1]); ctx.lineTo(zp[0]+3,zp[1]); ctx.stroke();
+    ctx.fillText(gz+'m', zp[0]-6, zp[1]+3);
+  }}
+  ctx.fillText('Z (高度)', zTop[0]-4, zTop[1]-8);
+  ctx.restore();
+
+  // 2) 轨迹、地面投影与航点绘制，并收集载具用于深度排序
+  const drawQueue = [];
+  const liveHulls = [];
+  const unitScaleM = Math.max(0.9, span * 0.032);
+
+  data.forEach(d=>{{
+    const ts=d.ts, color=d.usv.color, uK=d.usv.idx, sp=d.sp;
+    if(t<ts.time[0]-0.5&&findPeerPos(data,d,t)) return;
+    if(t>ts.time[ts.time.length-1]+fadeDur&&findPeerPos(data,d,t)) return;
+    let idx=0;
+    for(let i=0;i<ts.time.length;i++) {{ if(ts.time[i]<=t) idx=i; else break; }}
+    const pos=sampleSmoothPos(sp,t)||{{x:ts.pose_x[idx],y:ts.pose_y[idx],z:(ts.pose_z&&ts.pose_z[idx])||0,yaw:(ts.yaw_deg[idx]||0)*Math.PI/180,roll:0,pitch:0}};
+    const cx=pos.x, cy=pos.y, cz=pos.z||0;
+    const curTaskIdx=ts.task_idx?ts.task_idx[idx]:0;
+    const curGoalId=ts.goal_id?ts.goal_id[idx]:0;
+
+    const tfKey='u'+uK;
+    const tf=replayState._taskFade[tfKey];
+    const hasOwnTransition=(tf&&tf.prevTask!==undefined);
+    const selfEndedForFade=t>ts.time[ts.time.length-1];
+    let baseA=1.0;
+    if(!hasOwnTransition&&selfEndedForFade&&globalFadeTime!==null&&globalFadeTime!==undefined) {{
+      const gfe=t-globalFadeTime;
+      baseA=gfe>=fadeDur?0:1.0-gfe/fadeDur;
+    }}
+    let fadeInA=1.0;
+    if(hasOwnTransition&&tf.fadeStart!==undefined) fadeInA=Math.min(1.0,(t-tf.fadeStart)/fadeDur);
+    const curA=baseA*fadeInA;
+
+    let taskStartIdx=idx, taskEndIdx=idx;
+    if(ts.task_idx) {{
+      while(taskStartIdx>0 && ts.task_idx[taskStartIdx-1]===curTaskIdx) taskStartIdx--;
+      while(taskEndIdx<ts.time.length-1 && ts.task_idx[taskEndIdx+1]===curTaskIdx) taskEndIdx++;
+    }} else {{ taskStartIdx=0; taskEndIdx=ts.time.length-1; }}
+    const taskStartTime=ts.time[taskStartIdx], taskEndTime=ts.time[taskEndIdx];
+    let spTaskStart=0, spTaskEnd=sp.t.length-1, spIdx=0;
+    for(let i=0;i<sp.t.length;i++) {{ if(sp.t[i]>=taskStartTime) {{ spTaskStart=i; break; }} }}
+    for(let i=sp.t.length-1;i>=0;i--) {{ if(sp.t[i]<=taskEndTime) {{ spTaskEnd=i; break; }} }}
+    for(let i=0;i<sp.t.length;i++) {{ if(sp.t[i]<=t) spIdx=i; else break; }}
+
+    // 原始规划航线（3D，使用目标高度或起点高度）
+    const taskTargets=d.targets.filter(tgt=>(tgt.task_idx||0)===curTaskIdx);
+    if(replayState.showPlannedRoute && taskTargets.length>=1) {{
+      ctx.save(); ctx.strokeStyle=color; ctx.lineWidth=1.2; ctx.globalAlpha=0.28*curA; ctx.setLineDash([7,5]);
+      ctx.beginPath();
+      const s0=proj(ts.pose_x[taskStartIdx], ts.pose_y[taskStartIdx], (ts.pose_z&&ts.pose_z[taskStartIdx])||0);
+      ctx.moveTo(s0[0],s0[1]);
+      taskTargets.forEach(tg=>{{ const tp=proj(tg.x,tg.y,tg.z||0); ctx.lineTo(tp[0],tp[1]); }});
+      ctx.stroke(); ctx.restore();
+    }}
+
+    // 地面阴影投影轨迹（仅 3D 载具或高度 > 0.2m）
+    if(replayState.showShadow && d.usv.is_3d) {{
+      ctx.save(); ctx.beginPath(); ctx.strokeStyle=color; ctx.lineWidth=1.1; ctx.globalAlpha=0.18*curA; ctx.setLineDash([3,4]);
+      for(let i=spTaskStart;i<=spIdx;i++) {{
+        const gp=proj(sp.x[i],sp.y[i],0);
+        if(i===spTaskStart) ctx.moveTo(gp[0],gp[1]); else ctx.lineTo(gp[0],gp[1]);
+      }}
+      const gCur=proj(cx,cy,0); ctx.lineTo(gCur[0],gCur[1]);
+      ctx.stroke(); ctx.restore();
+    }}
+
+    // 3D 已走实线轨迹
+    ctx.save(); ctx.beginPath(); ctx.strokeStyle=color; ctx.lineWidth=2.4; ctx.globalAlpha=0.82*curA;
+    for(let i=spTaskStart;i<=spIdx;i++) {{
+      const p3=proj(sp.x[i],sp.y[i],sp.z[i]||0);
+      if(i===spTaskStart) ctx.moveTo(p3[0],p3[1]); else ctx.lineTo(p3[0],p3[1]);
+    }}
+    const curP=proj(cx,cy,cz); ctx.lineTo(curP[0],curP[1]);
+    ctx.stroke(); ctx.restore();
+
+    // 3D 未来虚线轨迹
+    if(spIdx<spTaskEnd) {{
+      ctx.save(); ctx.beginPath(); ctx.strokeStyle=color; ctx.lineWidth=1.0; ctx.globalAlpha=0.16*curA; ctx.setLineDash([4,4]);
+      ctx.moveTo(curP[0],curP[1]);
+      for(let i=spIdx+1;i<=spTaskEnd;i++) {{
+        const p3=proj(sp.x[i],sp.y[i],sp.z[i]||0); ctx.lineTo(p3[0],p3[1]);
+      }}
+      ctx.stroke(); ctx.restore();
+    }}
+
+    // 3D 目标航点（带地面垂线 + 到达动画）
+    taskTargets.forEach(tgt=>{{
+      const tz=tgt.z||0;
+      const tp=proj(tgt.x,tgt.y,tz);
+      const tgp=proj(tgt.x,tgt.y,0);
+      const gfk=uK+'_'+curTaskIdx+'_'+tgt.id;
+      const reached=!!replayState.goalReachedFlags[gfk];
+      const highlightAge=t-(replayState.goalReachedTime[gfk]||0);
+      const arrStatus=d.arrivalMap[curTaskIdx+'_'+tgt.id]||'unknown';
+      const arrColor=(arrStatus==='arrived'||arrStatus==='passed')?'#4CAF50':arrStatus==='diverged'?'#FFB300':'#F44336';
+      if(replayState.showShadow && tz>0.1) {{
+        ctx.save(); ctx.strokeStyle=reached?arrColor:color; ctx.globalAlpha=0.22*curA; ctx.lineWidth=1; ctx.setLineDash([2,3]);
+        ctx.beginPath(); ctx.moveTo(tp[0],tp[1]); ctx.lineTo(tgp[0],tgp[1]); ctx.stroke();
+        ctx.beginPath(); ctx.arc(tgp[0],tgp[1],2.5,0,Math.PI*2); ctx.fillStyle=reached?arrColor:color; ctx.fill();
+        ctx.restore();
+      }}
+      if(reached) {{
+        if(highlightAge<2.0) {{
+          const prog=highlightAge/2.0, fa=(1.0-prog*0.5)*curA;
+          ctx.globalAlpha=fa; drawStar(ctx,tp[0],tp[1],9,arrColor);
+          ctx.beginPath(); ctx.arc(tp[0],tp[1],9+prog*16,0,Math.PI*2);
+          ctx.strokeStyle=arrColor; ctx.lineWidth=2; ctx.globalAlpha=0.55*fa; ctx.stroke(); ctx.globalAlpha=1.0;
+        }} else {{
+          ctx.globalAlpha=0.5*curA; drawStar(ctx,tp[0],tp[1],6.5,arrColor); ctx.globalAlpha=1.0;
+        }}
+      }} else {{
+        ctx.globalAlpha=curA; drawStar(ctx,tp[0],tp[1],7.5,color); ctx.globalAlpha=1.0;
+      }}
+      if(replayState.showGoalLabels) {{
+        ctx.fillStyle=reached?arrColor:color; ctx.font='9px Inter,system-ui,sans-serif'; ctx.textAlign='center';
+        ctx.fillText(`${{tgt.id}}(${{tz.toFixed(1)}}m)`,tp[0],tp[1]-12);
+      }}
+    }});
+
+    // 当前指向目标虚线
+    if(curGoalId>0) {{
+      const nextTgt=taskTargets.find(g=>g.id===curGoalId);
+      if(nextTgt) {{
+        const tp=proj(nextTgt.x,nextTgt.y,nextTgt.z||0);
+        ctx.save(); ctx.beginPath(); ctx.moveTo(curP[0],curP[1]); ctx.lineTo(tp[0],tp[1]);
+        ctx.strokeStyle=color; ctx.lineWidth=1.3; ctx.globalAlpha=0.45*curA; ctx.setLineDash([5,4]); ctx.stroke();
+        ctx.restore();
+      }}
+    }}
+
+    // 到达检测（与 2D 一致）
+    const reachGate=Math.max(1.5, (d.usv.reach_xy||1.5)*1.05);
+    if(ts.goal_id) {{
+      const cg=ts.goal_id[idx], cti=ts.task_idx?ts.task_idx[idx]:0;
+      const prevKey=uK+'_prev';
+      if(!(prevKey in replayState._prevGoals)) replayState._prevGoals[prevKey]={{g:cg,t:cti}};
+      const prev=replayState._prevGoals[prevKey];
+      if(cg!==prev.g||cti!==prev.t) {{
+        const prevFk=uK+'_'+prev.t+'_'+prev.g;
+        const arrStatus=d.arrivalMap[prev.t+'_'+prev.g]||'unknown';
+        if(!replayState.goalReachedFlags[prevFk] && arrStatus!=='not_reached' && arrStatus!=='unknown') {{
+          replayState.goalReachedFlags[prevFk]=true; replayState.goalReachedTime[prevFk]=t;
+          if(arrStatus==='arrived'||arrStatus==='passed') sfxGoalReached(); else if(arrStatus==='diverged') sfxGoalDiverged();
+        }}
+        replayState._prevGoals[prevKey]={{g:cg,t:cti}};
+      }}
+      if(cg>0&&ts.distance&&ts.distance[idx]<=reachGate) {{
+        const fk=uK+'_'+cti+'_'+cg, arrStatus=d.arrivalMap[cti+'_'+cg]||'unknown';
+        if(!replayState.goalReachedFlags[fk] && (arrStatus==='arrived'||arrStatus==='passed')) {{
+          replayState.goalReachedFlags[fk]=true; replayState.goalReachedTime[fk]=t; sfxGoalReached();
+        }}
+      }}
+    }}
+
+    const rxy=d.usv.radius_xy||0.375, rz=d.usv.radius_z||0.5;
+    const minE=(ts.min_ellipsoid_ratio&&ts.min_ellipsoid_ratio[idx])||null;
+    liveHulls.push({{id:d.usv.id,x:cx,y:cy,z:cz,rxy,rz,is3d:d.usv.is_3d}});
+    drawQueue.push({{
+      depth:curP[2], cx, cy, cz, yaw:pos.yaw, pitch:pos.pitch||0, roll:pos.roll||0,
+      color, id:d.usv.id, vtype:d.usv.vehicle_type, is3d:d.usv.is_3d,
+      rxy, rz, rlActive:!!(ts.rl_active&&ts.rl_active[idx]===1), minE, ghost:false
+    }});
+  }});
+
+  // 幽灵/静止邻机
+  const EXT_COLORS={{'usv_01':'#2196F3','usv_02':'#F44336','usv_03':'#4CAF50','usv_04':'#FF9800','usv_05':'#9C27B0'}};
+  data.forEach(dSelf=>{{
+    const ts=dSelf.ts;
+    if(!(t<ts.time[0]-0.5) && t<=ts.time[ts.time.length-1]+fadeDur) return;
+    const bp=findPeerPos(data,dSelf,t);
+    if(bp) {{
+      const p3=proj(bp.x,bp.y,bp.z||0);
+      liveHulls.push({{id:dSelf.usv.id,x:bp.x,y:bp.y,z:bp.z||0,rxy:dSelf.usv.radius_xy||0.375,rz:dSelf.usv.radius_z||0.5,is3d:dSelf.usv.is_3d}});
+      drawQueue.push({{depth:p3[2],cx:bp.x,cy:bp.y,cz:bp.z||0,yaw:bp.yaw,pitch:0,roll:0,color:dSelf.usv.color,id:dSelf.usv.id+'(静止)',vtype:dSelf.usv.vehicle_type,is3d:dSelf.usv.is_3d,rxy:dSelf.usv.radius_xy||0.375,rz:dSelf.usv.radius_z||0.5,rlActive:false,minE:null,ghost:true}});
+    }}
+  }});
+  for(const nid in extPeerPos) {{
+    const bp=extPeerPos[nid], p3=proj(bp.x,bp.y,bp.z||0), ec=EXT_COLORS[nid]||'#90A4AE';
+    liveHulls.push({{id:nid,x:bp.x,y:bp.y,z:bp.z||0,rxy:0.375,rz:0.5,is3d:(bp.z||0)>0.3}});
+    drawQueue.push({{depth:p3[2],cx:bp.x,cy:bp.y,cz:bp.z||0,yaw:bp.yaw,pitch:0,roll:0,color:ec,id:nid+'(静止)',vtype:'usv_diff',is3d:(bp.z||0)>0.3,rxy:0.375,rz:0.5,rlActive:false,minE:null,ghost:true}});
+  }}
+
+  // 3) 按深度从远到近绘制载具、高度杆与 3D 椭球包络
+  drawQueue.sort((a,b)=>a.depth-b.depth);
+  drawQueue.forEach(item=>{{
+    const pTop=proj(item.cx,item.cy,item.cz);
+    const pGnd=proj(item.cx,item.cy,0);
+    // 垂直高度杆 + 地面阴影圆
+    if(replayState.showShadow && item.cz>0.08) {{
+      ctx.save();
+      ctx.strokeStyle=item.color; ctx.globalAlpha=item.ghost?0.25:0.55; ctx.lineWidth=1.3; ctx.setLineDash([3,3]);
+      ctx.beginPath(); ctx.moveTo(pTop[0],pTop[1]); ctx.lineTo(pGnd[0],pGnd[1]); ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.beginPath(); ctx.ellipse(pGnd[0],pGnd[1],7,3.5,0,0,Math.PI*2);
+      ctx.fillStyle=item.color; ctx.globalAlpha=0.25; ctx.fill();
+      ctx.strokeStyle=item.color; ctx.globalAlpha=0.55; ctx.stroke();
+      ctx.restore();
+    }}
+    // 3D 椭球安全包络线框
+    if(replayState.showEnvelope && item.is3d) {{
+      const ec=(item.minE!==null&&item.minE<0.70)?'#FF5252':(item.minE!==null&&item.minE<1.00)?'#FFD740':item.color;
+      drawEllipsoidWire3D(ctx,proj,item.cx,item.cy,item.cz,item.rxy,item.rz,ec,item.minE!==null&&item.minE<1.0?0.65:0.25);
+    }}
+    ctx.save();
+    if(item.ghost) ctx.globalAlpha=0.55;
+    drawVehicle3D(ctx,proj,item.cx,item.cy,item.cz,item.yaw,item.pitch,item.roll,item.vtype,item.color,Math.max(item.rxy,unitScaleM));
+    ctx.restore();
+    // 标签
+    const lbl=item.is3d?`${{item.id}} (Z:${{item.cz.toFixed(1)}}m)`:item.id;
+    ctx.fillStyle=item.color; ctx.font='bold 11px Inter,system-ui,sans-serif'; ctx.textAlign='center';
+    ctx.fillText(lbl,pTop[0],pTop[1]-16);
+    if(item.rlActive) {{
+      ctx.fillStyle='#00BCD4'; ctx.font='bold 9px Inter,system-ui,sans-serif';
+      ctx.fillText('RL',pTop[0],pTop[1]+20);
+    }}
+  }});
+
+  // 4) 3D 近距实时连线标尺
+  for(let i=0;i<liveHulls.length;i++) {{
+    for(let j=i+1;j<liveHulls.length;j++) {{
+      const a=liveHulls[i], b=liveHulls[j];
+      const dxy=Math.hypot(a.x-b.x,a.y-b.y), dz=Math.abs((a.z||0)-(b.z||0));
+      const reqXY=Math.max(0.6,(a.rxy||0.375)+(b.rxy||0.375));
+      const reqZ=Math.max(0.8,(a.rz||0.5)+(b.rz||0.5));
+      const ellip=(a.is3d||b.is3d)?Math.hypot(dxy/reqXY, dz/reqZ):(dxy/reqXY);
+      if(dxy>0.02 && ellip<2.4) {{
+        const pa=proj(a.x,a.y,a.z||0), pb=proj(b.x,b.y,b.z||0);
+        const lc=ellip>=1.0?'#69F0AE':ellip>=0.70?'#FFD740':'#FF5252';
+        const d3d=Math.hypot(dxy,dz);
+        const txt=(a.is3d||b.is3d)?`${{d3d.toFixed(1)}}m (E:${{ellip.toFixed(2)}}x ΔZ:${{dz.toFixed(1)}}m)`:`${{dxy.toFixed(2)}}m`;
+        ctx.save();
+        ctx.beginPath(); ctx.moveTo(pa[0],pa[1]); ctx.lineTo(pb[0],pb[1]);
+        ctx.strokeStyle=lc; ctx.lineWidth=1.8; ctx.setLineDash([4,3]); ctx.globalAlpha=0.9; ctx.stroke(); ctx.setLineDash([]);
+        const mx=(pa[0]+pb[0])/2, my=(pa[1]+pb[1])/2, bw=txt.length*5.8+10;
+        ctx.fillStyle='rgba(10,14,23,0.86)'; ctx.fillRect(mx-bw/2,my-9,bw,15);
+        ctx.fillStyle=lc; ctx.font='bold 10px Inter,system-ui,sans-serif'; ctx.textAlign='center'; ctx.fillText(txt,mx,my+2);
+        ctx.restore();
+      }}
+    }}
+  }}
+
+  // 5) 左下角 3D 坐标轴罗盘
+  const axX=38, axY=h-38, axLen=22;
+  const drawAxis=(vx,vy,vz,col,lbl)=>{{
+    const x1=vx*ca-vy*sa, y1=vx*sa+vy*ca, y2=y1*se+vz*ce;
+    ctx.beginPath(); ctx.moveTo(axX,axY); ctx.lineTo(axX+x1*axLen,axY-y2*axLen);
+    ctx.strokeStyle=col; ctx.lineWidth=1.8; ctx.stroke();
+    ctx.fillStyle=col; ctx.font='bold 10px Inter,system-ui,sans-serif'; ctx.textAlign='center';
+    ctx.fillText(lbl,axX+x1*(axLen+9),axY-y2*(axLen+9)+3);
+  }};
+  drawAxis(1,0,0,'#EF5350','X');
+  drawAxis(0,1,0,'#66BB6A','Y');
+  drawAxis(0,0,1,'#29B6F6','Z');
+
+  // HUD 时间与 3D 操作提示
+  ctx.fillStyle='rgba(100,255,218,0.82)'; ctx.font='12px Inter,system-ui,sans-serif'; ctx.textAlign='left';
+  ctx.fillText(`t = ${{t.toFixed(1)}}s  |  ${{replayState.speed}}x  |  3D 透视 (Z×${{zScale.toFixed(1)}})`,12,20);
+  ctx.fillStyle='rgba(255,255,255,0.42)'; ctx.font='10px Inter,system-ui,sans-serif'; ctx.textAlign='right';
+  ctx.fillText('左键旋转(或切✋平移) · 中键/Shift+左键平移 · 滚轮缩放 · 双击复位', w-12, h-10);
+}}
+
 // ═══ 初始化 ═══
 function init() {{
+  replayState.viewMode = USV_LIST.some(u=>u.is_3d) ? '3d' : '2d';
+  initReplay3DMouse();
+  syncReplay3DUI();
   buildSelector(); buildReplayToggle(); refreshAll(); renderReplayFrame();
 
   document.addEventListener('keydown',(ev)=>{{
@@ -3015,6 +3628,146 @@ function init() {{
 
 if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',init);
 else init();
+
+// ═══ 双语热切换引擎 (ZH <-> EN，默认跟随地面站 --lang 参数，且支持页内一键切换) ═══
+let REPORT_LANG = '{init_lang}';
+const _I18N_PAIRS = [
+  ['异构集群多航次分析报告', 'Heterogeneous Swarm Navigation Report'],
+  ['异构集群多载具导航分析报告', 'Heterogeneous Swarm Navigation Report'],
+  ['异构导航分析报告', 'Heterogeneous Navigation Report'],
+  ['架/艘参演载具', 'Vehicles'],
+  ['PX4 uXRCE-DDS + 2D/3D 异构 RL 进化版', 'PX4 uXRCE-DDS + 2D/3D Heterogeneous RL'],
+  ['生成时间', 'Generated'],
+  ['载具筛选', 'Vehicles'],
+  ['核心看板 & 排行', 'KPI & Ranking'],
+  ['八维雷达', '8D Radar'],
+  ['动态路径回放', 'Path Replay'],
+  ['轨迹 & 原始航线', 'Trajectories'],
+  ['3D 高度错层', '3D Altitude'],
+  ['3D 椭球安全包络 & CPA', '3D Envelope & CPA'],
+  ['速度 & 控制', 'Velocity & Ctrl'],
+  ['航线偏差 & 航向', 'CTE & Heading'],
+  ['分航点明细', 'Per-Waypoint'],
+  ['参演载具筛选与全局核心看板', 'Vehicle Selection & Core KPI Dashboard'],
+  ['全选 / 反选全部载具', 'Select / Deselect All Vehicles'],
+  ['智能诊断摘要与异构载具量化对比表', 'Diagnostics Summary & Heterogeneous Comparison'],
+  ['“老司机”八维综合评估雷达图', '8-Dimension Comprehensive Evaluation Radar'],
+  ['2D 动态路径回放（含原始航线基准 & 实时近距标尺）', '2D Dynamic Path Replay (Planned Route & Proximity Ruler)'],
+  ['航行轨迹与原始规划航线对比', 'Actual Trajectory vs. Planned Route'],
+  ['3D 高度分层与垂向速度控制分析', '3D Altitude Separation & Vertical Velocity Control'],
+  ['异构 3D 椭球安全裕度包络与 CPA 会遇事件矩阵', '3D Ellipsoid Safety Envelope & CPA Encounter Matrix'],
+  ['速度跟踪与控制指令响应', 'Velocity Tracking & Control Commands'],
+  ['航线横向偏差 (CTE) 与航向跟踪误差', 'Cross-Track Error (CTE) & Heading Error'],
+  ['分航点执行明细表', 'Per-Waypoint Execution Details'],
+  ['原始航线', 'Planned Route'],
+  ['航点ID', 'Goal IDs'],
+  ['仿生飞艇', 'Bionic Airship'],
+  ['仿生海豚', 'Bionic Dolphin'],
+  ['双矢量飞行球', 'Vector Sphere'],
+  ['飞行球', 'Flying Sphere'],
+  ['差速无人船', 'Diff USV'],
+  ['无人船', 'USV'],
+  ['载具', 'Vehicle'],
+  ['到达阈值', 'Reach'],
+  ['航段高度', 'Leg Alt'],
+  ['最近水平距', 'Min XY Dist'],
+  ['航点', 'Waypoint'],
+  ['时长', 'Duration'],
+  ['均CTE', 'Avg CTE'],
+  ['绕行比', 'Detour'],
+  ['均航向差', 'Avg YawErr'],
+  ['均速', 'Avg Speed'],
+  ['有效控制%', 'Active Ctrl%'],
+  ['贴线 |CTE|', 'CTE'],
+  ['中位R', 'Med R'],
+  ['椭球E', 'Ellip E'],
+  ['最小距', 'Min Dist'],
+  ['纯RL', 'Pure RL'],
+  ['ω振荡', 'ω Osc'],
+  ['分', ' pts'],
+  ['航线贴合', 'Route Fit'],
+  ['安全避让', 'Avoidance'],
+  ['转向圆润', 'Turn Smooth'],
+  ['航点达成', 'Goal Reach'],
+  ['绕行效率', 'Detour Eff'],
+  ['航向稳定', 'Yaw Stab'],
+  ['巡航效率', 'Cruise Eff'],
+  ['控制平顺', 'Ctrl Smooth'],
+  ['综合评分', 'Total Score'],
+  ['平均评分', 'Avg Score'],
+  ['安全裕度', 'Safety Margin'],
+  ['平均速度', 'Avg Speed'],
+  ['平均贴线', 'Avg CTE'],
+  ['会遇事件', 'Encounters'],
+  ['无近距会遇', 'No Close Encounters'],
+  ['WiFi 信号对比', 'WiFi RSSI Comparison'],
+  ['参演', 'Active'],
+  ['排名', 'Rank'],
+  ['机型', 'Type'],
+  ['总分', 'Score'],
+  ['等级', 'Grade'],
+  ['时间', 'Time'],
+  ['距离', 'Distance'],
+  ['速度', 'Speed'],
+  ['高度', 'Altitude'],
+  ['偏航', 'Yaw'],
+];
+
+let _langApplying = false;
+const _origTextMap = new WeakMap();
+
+function _translateStr(s, lang) {{
+  if (!s || lang !== 'en') return s;
+  let out = s;
+  for (const [zh, en] of _I18N_PAIRS) {{
+    if (out.includes(zh)) out = out.split(zh).join(en);
+  }}
+  return out;
+}}
+
+function applyReportLang(lang) {{
+  if (_langApplying) return;
+  _langApplying = true;
+  try {{
+    REPORT_LANG = (lang === 'en') ? 'en' : 'zh';
+    document.documentElement.lang = REPORT_LANG === 'en' ? 'en' : 'zh-CN';
+    const btn = document.getElementById('btn-lang-toggle');
+    if (btn) btn.textContent = REPORT_LANG === 'en' ? '🌐 切换中文' : '🌐 English';
+
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    const nodes = [];
+    let n;
+    while ((n = walker.nextNode())) {{
+      const p = n.parentElement;
+      if (!p || p.tagName === 'SCRIPT' || p.tagName === 'STYLE' || p.id === 'btn-lang-toggle') continue;
+      if (n.nodeValue && n.nodeValue.trim()) nodes.push(n);
+    }}
+    for (const tn of nodes) {{
+      if (!_origTextMap.has(tn)) _origTextMap.set(tn, tn.nodeValue);
+      const orig = _origTextMap.get(tn);
+      const target = REPORT_LANG === 'en' ? _translateStr(orig, 'en') : orig;
+      if (tn.nodeValue !== target) tn.nodeValue = target;
+    }}
+    if (!document._origTitle) document._origTitle = document.title;
+    document.title = REPORT_LANG === 'en' ? _translateStr(document._origTitle, 'en') : document._origTitle;
+  }} finally {{
+    _langApplying = false;
+  }}
+}}
+
+function toggleReportLang() {{
+  applyReportLang(REPORT_LANG === 'en' ? 'zh' : 'en');
+}}
+
+const _langObserver = new MutationObserver(() => {{
+  if (REPORT_LANG === 'en' && !_langApplying) {{
+    applyReportLang('en');
+  }}
+}});
+setTimeout(() => {{
+  applyReportLang(REPORT_LANG);
+  _langObserver.observe(document.body, {{ childList: true, subtree: true }});
+}}, 250);
 </script>
 </body>
 </html>'''

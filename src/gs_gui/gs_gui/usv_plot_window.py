@@ -18,7 +18,7 @@ from PyQt5.QtWidgets import (
 from PyQt5.QtCore import QTimer, Qt, QPointF, QRectF
 from PyQt5.QtCore import Qt as QtCore
 from PyQt5.QtGui import (
-    QPainter, QPen, QBrush, QColor, QPolygonF, QFont, QLinearGradient, QPainterPath
+    QPainter, QPen, QBrush, QColor, QPolygonF, QFont, QLinearGradient, QRadialGradient, QPainterPath
 )
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas, NavigationToolbar2QT
 from matplotlib.figure import Figure
@@ -32,10 +32,32 @@ from matplotlib.transforms import offset_copy
 import numpy as np
 import time
 import datetime
+from gs_gui.i18n import is_english, t as _i18n_t
 
-# Configure matplotlib font
-plt.rcParams['font.sans-serif'] = ['DejaVu Sans', 'SimHei', 'Arial Unicode MS', 'WenQuanYi Micro Hei']
-plt.rcParams['axes.unicode_minus'] = False
+# Configure matplotlib CJK-first font list (auto-detect installed CJK fonts to prevent '□□□' boxes in 2D view)
+def _configure_matplotlib_cjk_fonts():
+    import matplotlib.font_manager as fm
+    preferred_cjk = [
+        'WenQuanYi Micro Hei',
+        'WenQuanYi Zen Hei',
+        'Noto Sans CJK SC',
+        'Noto Sans SC',
+        'Source Han Sans SC',
+        'Microsoft YaHei',
+        'SimHei',
+        'PingFang SC',
+        'Droid Sans Fallback',
+        'Arial Unicode MS',
+    ]
+    installed = {f.name for f in fm.fontManager.ttflist}
+    ordered = [name for name in preferred_cjk if name in installed]
+    # DejaVu Sans 放在 CJK 字体之后作为数学与箭头等特殊符号兜底
+    ordered.extend(['DejaVu Sans', 'sans-serif'])
+    plt.rcParams['font.sans-serif'] = ordered
+    plt.rcParams['axes.unicode_minus'] = False
+
+
+_configure_matplotlib_cjk_fonts()
 
 
 # =====================================================================
@@ -572,7 +594,7 @@ class ThreeDTargetDialog(QDialog):
 
     def __init__(self, usv_list, default_xyz=(0.0, 0.0, 0.0), preselected_id=None, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("🎯 发送三维目标点 (3D Goal)")
+        self.setWindowTitle(_i18n_t("🎯 发送三维目标点 (3D Goal)", "🎯 Send 3D Goal"))
         self.setMinimumWidth(360)
 
         layout = QVBoxLayout(self)
@@ -606,12 +628,12 @@ class ThreeDTargetDialog(QDialog):
         if self.usv_list_widget.count() > 0 and not self.usv_list_widget.selectedItems():
             self.usv_list_widget.item(0).setSelected(True)
 
-        form.addRow("目标个体 (可多选):", self.usv_list_widget)
+        form.addRow(_i18n_t("目标个体 (可多选):", "Target Vehicles (Multi):"), self.usv_list_widget)
 
         self.coord_combo = QComboBox()
-        self.coord_combo.addItem("局部 ENU 坐标 (地面站 3D 场景直指)", "local")
-        self.coord_combo.addItem("任务区域坐标 (叠加 Area Center 偏移)", "area")
-        form.addRow("参考坐标系:", self.coord_combo)
+        self.coord_combo.addItem(_i18n_t("局部 ENU 坐标 (地面站 3D 场景直指)", "Local ENU (Direct 3D Scene)"), "local")
+        self.coord_combo.addItem(_i18n_t("任务区域坐标 (叠加 Area Center 偏移)", "Mission Area (With Area Center Offset)"), "area")
+        form.addRow(_i18n_t("参考坐标系:", "Reference Frame:"), self.coord_combo)
 
         self.spin_x = QDoubleSpinBox()
         self.spin_x.setRange(-5000.0, 5000.0)
@@ -619,7 +641,7 @@ class ThreeDTargetDialog(QDialog):
         self.spin_x.setSingleStep(0.5)
         self.spin_x.setSuffix(" m")
         self.spin_x.setValue(float(default_xyz[0]))
-        form.addRow("目标 X (东):", self.spin_x)
+        form.addRow(_i18n_t("目标 X (东):", "Target X (East):"), self.spin_x)
 
         self.spin_y = QDoubleSpinBox()
         self.spin_y.setRange(-5000.0, 5000.0)
@@ -627,7 +649,7 @@ class ThreeDTargetDialog(QDialog):
         self.spin_y.setSingleStep(0.5)
         self.spin_y.setSuffix(" m")
         self.spin_y.setValue(float(default_xyz[1]))
-        form.addRow("目标 Y (北):", self.spin_y)
+        form.addRow(_i18n_t("目标 Y (北):", "Target Y (North):"), self.spin_y)
 
         self.spin_z = QDoubleSpinBox()
         self.spin_z.setRange(-500.0, 2000.0)
@@ -635,10 +657,10 @@ class ThreeDTargetDialog(QDialog):
         self.spin_z.setSingleStep(0.5)
         self.spin_z.setSuffix(" m")
         self.spin_z.setValue(default_z)
-        form.addRow("目标 Z (高/深):", self.spin_z)
+        form.addRow(_i18n_t("目标 Z (高/深):", "Target Z (Alt):"), self.spin_z)
 
         yaw_row = QHBoxLayout()
-        self.chk_use_yaw = QCheckBox("指定到达航向")
+        self.chk_use_yaw = QCheckBox(_i18n_t("指定到达航向", "Specify Arrival Yaw"))
         self.spin_yaw_deg = QDoubleSpinBox()
         self.spin_yaw_deg.setRange(-180.0, 180.0)
         self.spin_yaw_deg.setDecimals(1)
@@ -647,18 +669,21 @@ class ThreeDTargetDialog(QDialog):
         self.chk_use_yaw.toggled.connect(self.spin_yaw_deg.setEnabled)
         yaw_row.addWidget(self.chk_use_yaw)
         yaw_row.addWidget(self.spin_yaw_deg)
-        form.addRow("航向约束:", yaw_row)
+        form.addRow(_i18n_t("航向约束:", "Yaw Constraint:"), yaw_row)
 
         layout.addLayout(form)
 
-        tip = QLabel("提示: 水面差速无人船 (2D) 将自动贴合 Z=0m 水面；飞艇/无人机/海豚支持任意三维高度/深度。")
+        tip = QLabel(_i18n_t(
+            "提示: 水面差速无人船 (2D) 将自动贴合 Z=0m 水面；飞艇/无人机/海豚支持任意三维高度/深度。",
+            "Tip: 2D surface vessels stay at Z=0m; 3D airships/spheres/dolphins support arbitrary 3D altitude.",
+        ))
         tip.setWordWrap(True)
         tip.setStyleSheet("color: #7f8c8d; font-size: 10pt;")
         layout.addWidget(tip)
 
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        buttons.button(QDialogButtonBox.Ok).setText("🚀 立即发送")
-        buttons.button(QDialogButtonBox.Cancel).setText("取消")
+        buttons.button(QDialogButtonBox.Ok).setText(_i18n_t("🚀 立即发送", "🚀 Send Now"))
+        buttons.button(QDialogButtonBox.Cancel).setText(_i18n_t("取消", "Cancel"))
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
@@ -914,8 +939,7 @@ class Usv3DCanvas(QWidget):
             pm = str(usv.get('platform_mode', '') or '').strip().lower()
             vt = 'bionic_airship' if (pm == '3d' or abs(z) > 0.35) else 'usv_diff'
 
-        # 远距离视觉放大系数，保证大场景下 0.60m 船体依然清晰可辨，近景恢复真实比例
-        vis_scale = max(1.0, min(4.2, self.distance / 14.0))
+        # 严格 1:1 真实米制尺寸渲染（28m 飞艇 / 5m 海豚 / Ø1.8m 飞行球 / 0.6m 无人船）
         c_main = QColor(base_hex)
         c_top = QColor(c_main).lighter(122)
         c_side = QColor(c_main).darker(125)
@@ -937,10 +961,12 @@ class Usv3DCanvas(QWidget):
                 painter.drawEllipse(QPointF(p_wat[0], p_wat[1]), 4.5, 2.8)
 
         center_xyz = np.array([x, y, z], dtype=float)
+        nose_len_m = 0.60
 
         if vt in ('bionic_airship', 'airship'):
-            # 仿生飞艇：流线椭球囊体 + 十字尾翼 + 吊舱
-            L, R = 1.35 * vis_scale, 0.34 * vis_scale
+            # 仿生飞艇：真实 1:1 尺寸 L=28.0m, 直径 D=7.0m (R=3.5m) + X型尾翼
+            L, R = 28.0, 3.5
+            nose_len_m = 0.55 * L
             ring_x = [-0.5 * L, -0.22 * L, 0.15 * L, 0.5 * L]
             ring_r = [0.0, 0.85 * R, 1.0 * R, 0.0]
             angles = [0.0, pi * 0.5, pi, pi * 1.5]
@@ -953,19 +979,20 @@ class Usv3DCanvas(QWidget):
                         [ring_x[i + 1], ring_r[i + 1] * cos(a1), ring_r[i + 1] * sin(a1)],
                         [ring_x[i],     ring_r[i] * cos(a1),     ring_r[i] * sin(a1)],
                     ]
-                    w_quad = self._transform_body(quad, center_xyz, yaw, pitch * 0.4)
+                    w_quad = self._transform_body(quad, center_xyz, yaw, pitch, roll)
                     fc = c_top if k in (0, 3) else c_side
                     fc.setAlpha(215)
                     self._draw_poly3d(painter, w_quad, fc, edge_c, edge_w * 0.75, cam_basis)
             # 尾翼
             fin_v = self._transform_body([
-                [-0.28 * L, 0.0, 0.0], [-0.52 * L, 0.0, 0.52 * R * 1.5], [-0.50 * L, 0.0, 0.0]
-            ], center_xyz, yaw, pitch * 0.4)
+                [-0.28 * L, 0.0, 0.0], [-0.52 * L, 0.0, 1.15 * R], [-0.50 * L, 0.0, 0.0]
+            ], center_xyz, yaw, pitch, roll)
             self._draw_poly3d(painter, fin_v, c_side, edge_c, edge_w * 0.8, cam_basis)
 
         elif vt in ('bionic_dolphin', 'dolphin'):
-            # 仿生海豚：流线梭形 + 背鳍 + 水平尾鳍（支持实时 6DoF 横滚与翻滚一周轴向动态提示环）
-            L, W, H = 1.15 * vis_scale, 0.28 * vis_scale, 0.24 * vis_scale
+            # 仿生海豚：真实 1:1 尺寸 L=5.0m, W=1.0m, H=0.9m（支持实时 6DoF 横滚与翻滚一周轴向动态提示环）
+            L, W, H = 5.0, 1.0, 0.9
+            nose_len_m = 0.65 * L
             is_rolling_now = bool(usv.get('barrel_rolling', False))
             roll_dir_now = int(usv.get('barrel_roll_dir', 0) or 0)
             eff_edge_c = QColor("#00E5FF" if roll_dir_now >= 0 else "#FF4081") if is_rolling_now else edge_c
@@ -988,7 +1015,7 @@ class Usv3DCanvas(QWidget):
 
             if is_rolling_now:
                 # 在海豚躯干外围绘制绕 X 纵轴旋转的立体动态翻滚光环 + 方向箭头
-                ring_rad = 0.44 * vis_scale
+                ring_rad = 1.4
                 phase = (time.time() * 4.5) * (1.0 if roll_dir_now >= 0 else -1.0)
                 ring_col = QColor("#00E5FF" if roll_dir_now >= 0 else "#FF4081")
                 ring_col.setAlpha(230)
@@ -1006,7 +1033,6 @@ class Usv3DCanvas(QWidget):
                             proj_pts.append(QPointF(sp_pt[0], sp_pt[1]))
                     if len(proj_pts) >= 3:
                         painter.drawPolyline(QPolygonF(proj_pts))
-                        # 在圆弧旋转前进端绘制立体小箭头
                         tip_idx = -1 if roll_dir_now >= 0 else 0
                         prev_idx = -2 if roll_dir_now >= 0 else 1
                         p_tip, p_prev = proj_pts[tip_idx], proj_pts[prev_idx]
@@ -1020,30 +1046,34 @@ class Usv3DCanvas(QWidget):
                 painter.restore()
 
         elif vt in ('flying_sphere', 'vector_sphere', 'sphere', 'uav'):
-            # 飞行球：立体球体 + 正交护环 + 航向指示锥
+            # 飞行球 / 双矢量球：真实 1:1 尺寸 Ø1.80m (R=0.90m) + 赤道护环
+            R = 0.90
+            nose_len_m = 1.45
             p_c = self.project_point(center_xyz, cam_basis)
             if p_c:
-                p_r = self.project_point(center_xyz + np.array([0.32 * vis_scale, 0.0, 0.0]), cam_basis)
-                rad_px = max(7.0, abs(p_r[0] - p_c[0]) if p_r else 10.0)
+                right_vec = cam_basis[1]
+                p_r = self.project_point(center_xyz + R * right_vec, cam_basis)
+                rad_px = max(3.5, hypot(p_r[0] - p_c[0], p_r[1] - p_c[1]) if p_r else 4.0)
                 grad_c = QColor(c_top)
                 grad_c.setAlpha(210)
                 painter.setPen(QPen(edge_c, edge_w))
                 painter.setBrush(QBrush(grad_c))
                 painter.drawEllipse(QPointF(p_c[0], p_c[1]), rad_px, rad_px)
-                # 赤道环
+                # 赤道环 (R=0.95m)
                 ring_pts = [
-                    self._transform_body([[0.36 * vis_scale * cos(a), 0.36 * vis_scale * sin(a), 0.0]], center_xyz, yaw)[0]
+                    self._transform_body([[0.95 * cos(a), 0.95 * sin(a), 0.0]], center_xyz, yaw)[0]
                     for a in np.linspace(0, 2 * pi, 17)
                 ]
                 ring_2d = [self.project_point(pt, cam_basis) for pt in ring_pts]
                 if all(ring_2d):
-                    painter.setPen(QPen(edge_c, 1.3))
+                    painter.setPen(QPen(edge_c, 1.2))
                     for i in range(len(ring_2d) - 1):
                         painter.drawLine(QPointF(ring_2d[i][0], ring_2d[i][1]), QPointF(ring_2d[i + 1][0], ring_2d[i + 1][1]))
 
         else:
-            # 差速无人船 (usv_diff / usv): 严格 0.60m × 0.30m 尖头单体船体 + 左右双推进器
-            L, W, H = 0.60 * vis_scale, 0.30 * vis_scale, 0.11 * vis_scale
+            # 差速无人船 (usv_diff / usv): 严格 1:1 真实尺寸 0.60m × 0.30m 尖头单体船体 + 左右双推进器
+            L, W, H = 0.60, 0.30, 0.14
+            nose_len_m = 0.55
             deck_local = [
                 [ 0.50 * L,  0.00 * W, H],   # 船艏尖端
                 [ 0.16 * L,  0.50 * W, H],   # 左舷前肩
@@ -1061,25 +1091,22 @@ class Usv3DCanvas(QWidget):
             ]
             deck_w = self._transform_body(deck_local, center_xyz, yaw)
             keel_w = self._transform_body(keel_local, center_xyz, yaw)
-            # 左舷与右舷立面
             self._draw_poly3d(painter, [deck_w[0], deck_w[1], keel_w[1], keel_w[0]], c_side, edge_c, 0.9, cam_basis)
             self._draw_poly3d(painter, [deck_w[1], deck_w[2], keel_w[2], keel_w[1]], c_side, edge_c, 0.9, cam_basis)
             self._draw_poly3d(painter, [deck_w[0], deck_w[5], keel_w[4], keel_w[0]], c_side, edge_c, 0.9, cam_basis)
             self._draw_poly3d(painter, [deck_w[5], deck_w[4], keel_w[3], keel_w[4]], c_side, edge_c, 0.9, cam_basis)
-            # 甲板顶面
             self._draw_poly3d(painter, deck_w, c_top, edge_c, edge_w, cam_basis)
-            # 差速双推进器标识点 (y = ±0.35W)
             for py_sign in (-0.35, 0.35):
                 thr_w = self._transform_body([[-0.48 * L, py_sign * W, 0.45 * H]], center_xyz, yaw)[0]
                 pt_thr = self.project_point(thr_w, cam_basis)
                 if pt_thr:
                     painter.setPen(Qt.NoPen)
                     painter.setBrush(QBrush(QColor("#F39C12")))
-                    painter.drawEllipse(QPointF(pt_thr[0], pt_thr[1]), 2.8, 2.8)
+                    painter.drawEllipse(QPointF(pt_thr[0], pt_thr[1]), 2.0, 2.0)
 
-        # 航向箭头
-        nose_a = self._transform_body([[0.42 * vis_scale, 0.0, 0.14 * vis_scale]], center_xyz, yaw, pitch * 0.3)[0]
-        nose_b = self._transform_body([[0.95 * vis_scale, 0.0, 0.14 * vis_scale]], center_xyz, yaw, pitch * 0.3)[0]
+        # 航向箭头（按真实机体长度比例从鼻锥前伸）
+        nose_a = self._transform_body([[0.45 * nose_len_m, 0.0, 0.0]], center_xyz, yaw, pitch * 0.5)[0]
+        nose_b = self._transform_body([[1.35 * nose_len_m, 0.0, 0.0]], center_xyz, yaw, pitch * 0.5)[0]
         pa = self.project_point(nose_a, cam_basis)
         pb = self.project_point(nose_b, cam_basis)
         if pa and pb:
@@ -1266,6 +1293,29 @@ class Usv3DCanvas(QWidget):
 
         # 5. 绘制实时尾迹、三维目标向量与按深度排序的异构载具
         default_colors = ['#3498db', '#e74c3c', '#2ecc71', '#f39c12', '#9b59b6', '#1abc9c', '#e67e22']
+        # 3D 编队领队 ↔ 跟随者虚拟骨架连线（展示立体队形拓扑结构）
+        if getattr(self.host, '_formation_leader_ids', None) and getattr(self.host, '_formation_follower_ids', None):
+            leader_pts_3d = []
+            follower_pts_3d = []
+            for usv in online_usvs:
+                uid = str(usv.get('namespace', 'unknown')).lstrip('/')
+                pos = usv.get('position', {}) or {}
+                pt3 = (float(pos.get('x', 0.0)), float(pos.get('y', 0.0)), float(pos.get('z', 0.0)))
+                if uid in self.host._formation_leader_ids or usv.get('namespace') in self.host._formation_leader_ids:
+                    leader_pts_3d.append(pt3)
+                elif uid in self.host._formation_follower_ids or usv.get('namespace') in self.host._formation_follower_ids:
+                    follower_pts_3d.append(pt3)
+            if leader_pts_3d and follower_pts_3d:
+                skel_pen = QPen(QColor(255, 215, 80, 130), 1.4, Qt.DashLine)
+                painter.setPen(skel_pen)
+                for fpt in follower_pts_3d:
+                    # 连到最近的领队
+                    nearest_l = min(
+                        leader_pts_3d,
+                        key=lambda lp: (lp[0] - fpt[0]) ** 2 + (lp[1] - fpt[1]) ** 2 + (lp[2] - fpt[2]) ** 2,
+                    )
+                    self._draw_segment_3d(painter, nearest_l, fpt, cam_basis)
+
         render_queue = []
         for idx, usv in enumerate(online_usvs):
             uid = str(usv.get('namespace', 'unknown')).lstrip('/')
@@ -1348,12 +1398,20 @@ class Usv3DCanvas(QWidget):
             is_leader = (uid in self.host._formation_leader_ids) or (usv.get('namespace') in self.host._formation_leader_ids)
             is_follower = (uid in self.host._formation_follower_ids) or (usv.get('namespace') in self.host._formation_follower_ids)
 
-            # 武装状态地面/机体脚下直观光环 (绿实圈=已解锁 / 红虚圈=已加锁 / 橙红双虚圈=保护锁止)
+            # 武装状态地面/机体脚下直观光环 (按 1:1 真实机架尺寸匹配半径)
             if getattr(self.host, 'show_status_symbols', True):
                 pos_u = usv.get('position', {}) or {}
                 ux_r, uy_r, uz_r = float(pos_u.get('x', 0.0)), float(pos_u.get('y', 0.0)), float(pos_u.get('z', 0.0))
-                vis_sc = max(1.0, min(4.2, self.distance / 14.0))
-                halo_r = 0.56 * vis_sc
+                vt_h = str(usv.get('vehicle_type', '') or '').strip().lower()
+                halo_r = {
+                    'bionic_airship': 15.0,
+                    'airship': 15.0,
+                    'bionic_dolphin': 3.0,
+                    'dolphin': 3.0,
+                    'flying_sphere': 1.2,
+                    'vector_sphere': 1.2,
+                    'sphere': 1.2,
+                }.get(vt_h, 0.48)
                 if bool(usv.get('protection_locked', False)):
                     hc = QColor("#FF6D00")
                     hc.setAlpha(185)
@@ -1367,6 +1425,24 @@ class Usv3DCanvas(QWidget):
                     hc.setAlpha(130)
                     painter.setPen(QPen(hc, 1.2, Qt.DotLine))
                 self._draw_circle_3d(painter, (ux_r, uy_r, uz_r), halo_r, cam_basis, segments=20)
+
+            # 3D LED 径向发光光晕（夜间光场演绎可视化）
+            if p_u and usv.get('led_status'):
+                led_st = usv.get('led_status') or {}
+                led_mode = str(led_st.get('mode', '')).lower()
+                if led_mode not in ('', 'led_off', 'off'):
+                    glow_c = QColor(color_hex)
+                    glow_r = 34.0 if is_leader else 26.0
+                    grad = QRadialGradient(p_u[0], p_u[1], glow_r)
+                    c_inner = QColor(glow_c.red(), glow_c.green(), glow_c.blue(), 135)
+                    c_mid = QColor(glow_c.red(), glow_c.green(), glow_c.blue(), 55)
+                    c_outer = QColor(glow_c.red(), glow_c.green(), glow_c.blue(), 0)
+                    grad.setColorAt(0.0, c_inner)
+                    grad.setColorAt(0.55, c_mid)
+                    grad.setColorAt(1.0, c_outer)
+                    painter.setPen(Qt.NoPen)
+                    painter.setBrush(QBrush(grad))
+                    painter.drawEllipse(QRectF(p_u[0] - glow_r, p_u[1] - glow_r, glow_r * 2.0, glow_r * 2.0))
 
             self._draw_vehicle_3d(painter, usv, color_hex, is_sel, is_leader, cam_basis)
             if p_u:
@@ -1382,25 +1458,47 @@ class Usv3DCanvas(QWidget):
                     pos = usv.get('position', {}) or {}
                     uz = float(pos.get('z', 0.0))
                     vt = str(usv.get('vehicle_type', '') or '').strip().lower()
-                    vt_prefix = {
-                        'bionic_airship': '[艇]',
-                        'airship': '[艇]',
-                        'bionic_dolphin': '[豚]',
-                        'dolphin': '[豚]',
-                        'flying_sphere': '[球]',
-                        'vector_sphere': '[矢球]',
-                        'sphere': '[球]',
-                        'uav': '[翼]',
-                        'usv': '[船]',
-                        'usv_diff': '[船]',
-                    }.get(vt, '[船]')
+                    if is_english():
+                        vt_prefix = {
+                            'bionic_airship': '[Airship]',
+                            'airship': '[Airship]',
+                            'bionic_dolphin': '[Dolphin]',
+                            'dolphin': '[Dolphin]',
+                            'flying_sphere': '[Sphere]',
+                            'vector_sphere': '[VecSphere]',
+                            'sphere': '[Sphere]',
+                            'uav': '[UAV]',
+                            'usv': '[USV]',
+                            'usv_diff': '[USV]',
+                        }.get(vt, '[USV]')
+                    else:
+                        vt_prefix = {
+                            'bionic_airship': '[艇]',
+                            'airship': '[艇]',
+                            'bionic_dolphin': '[豚]',
+                            'dolphin': '[豚]',
+                            'flying_sphere': '[球]',
+                            'vector_sphere': '[矢球]',
+                            'sphere': '[球]',
+                            'uav': '[翼]',
+                            'usv': '[船]',
+                            'usv_diff': '[船]',
+                        }.get(vt, '[船]')
                     alt_tag = f" Z:{uz:+.1f}m" if abs(uz) > 0.08 or vt in ('bionic_airship', 'bionic_dolphin', 'flying_sphere', 'vector_sphere') else ""
+                    vel_u = (usv.get('velocity', {}) or {}).get('linear', {}) or {}
+                    vx_u = float(vel_u.get('x', 0.0) or 0.0)
+                    vy_u = float(vel_u.get('y', 0.0) or 0.0)
+                    vz_u = float(vel_u.get('z', 0.0) or 0.0)
+                    spd_u = (vx_u * vx_u + vy_u * vy_u + (vz_u * vz_u if (abs(uz) > 0.08 or vt in ('bionic_airship', 'bionic_dolphin', 'flying_sphere', 'vector_sphere')) else 0.0)) ** 0.5
+                    spd_tag = f" V:{spd_u:.1f}m/s"
                     is_rolling_lbl = bool(usv.get('barrel_rolling', False))
                     roll_dir_lbl = int(usv.get('barrel_roll_dir', 0) or 0)
-                    roll_tag_3d = (" · [翻滚+]" if roll_dir_lbl >= 0 else " · [翻滚-]") if is_rolling_lbl else (
-                        " · [让位]" if bool(usv.get('yielding_active', False)) else ""
+                    roll_tag_3d = (
+                        _i18n_t(" · [翻滚+]", " · [Roll+]") if roll_dir_lbl >= 0 else _i18n_t(" · [翻滚-]", " · [Roll-]")
+                    ) if is_rolling_lbl else (
+                        _i18n_t(" · [让位]", " · [Yield]") if bool(usv.get('yielding_active', False)) else ""
                     )
-                    tag_text = f"{vt_prefix} {uid}{alt_tag}{roll_tag_3d}"
+                    tag_text = f"{vt_prefix} {uid}{alt_tag}{spd_tag}{roll_tag_3d}"
                     painter.setFont(QFont("DejaVu Sans", 9, QFont.Bold))
                     fm = painter.fontMetrics()
                     tw = fm.horizontalAdvance(tag_text) + 14
@@ -1480,8 +1578,17 @@ class Usv3DCanvas(QWidget):
         painter.setPen(text_fg)
         painter.setFont(QFont("DejaVu Sans", 8))
         hx, hy = self.hover_world_xy
-        proj_tag = "正交俯视" if self.ortho_mode else f"3D透视 Az:{self.azimuth_deg:.0f}° El:{self.elevation_deg:.0f}° D:{self.distance:.1f}m"
-        hud_str = f" {proj_tag}  |  水面光标 X:{hx:.1f}m Y:{hy:.1f}m  |  左键旋转/点选 · 中键平移 · 滚轮缩放 · 右键下发三维目标"
+        proj_tag = (
+            _i18n_t("正交俯视", "Ortho Top")
+            if self.ortho_mode
+            else (
+                f"{_i18n_t('3D透视', '3D Persp')} Az:{self.azimuth_deg:.0f}° El:{self.elevation_deg:.0f}° D:{self.distance:.1f}m"
+            )
+        )
+        hud_str = _i18n_t(
+            f" {proj_tag}  |  水面光标 X:{hx:.1f}m Y:{hy:.1f}m  |  左键旋转/点选 · 中键平移 · 滚轮缩放 · 右键下发三维目标",
+            f" {proj_tag}  |  Cursor X:{hx:.1f}m Y:{hy:.1f}m  |  LMB Orbit/Select · MMB Pan · Wheel Zoom · RMB 3D Goal",
+        )
         painter.drawText(hud_rect, Qt.AlignVCenter | Qt.AlignLeft, hud_str)
         painter.end()
 
@@ -1515,49 +1622,53 @@ class Usv3DCanvas(QWidget):
 
         if n_online == 0:
             lock_kind, lock_col, lock_bg = 'lock_closed', '#90A4AE', '#1C2630'
-            arm_str = "集群离线 (0/0)"
+            arm_str = _i18n_t("集群离线 (0/0)", "Fleet Offline (0/0)")
         elif any_arm_pend:
             lock_kind, lock_col, lock_bg = 'lock_open', '#00E5FF', '#0A2836'
-            arm_str = f"集群解锁下发中 ({n_armed}/{n_online})"
+            arm_str = _i18n_t(f"集群解锁下发中 ({n_armed}/{n_online})", f"Arming ({n_armed}/{n_online})")
         elif any_disarm_pend:
             lock_kind, lock_col, lock_bg = 'lock_closed', '#FFB300', '#2E2106'
-            arm_str = f"集群加锁下发中 ({n_armed}/{n_online})"
+            arm_str = _i18n_t(f"集群加锁下发中 ({n_armed}/{n_online})", f"Disarming ({n_armed}/{n_online})")
         elif n_armed == n_online:
             lock_kind, lock_col, lock_bg = 'lock_open', '#00E676', '#0B2E1B'
-            arm_str = f"集群全部已解锁 ({n_armed}/{n_online})"
+            arm_str = _i18n_t(f"集群全部已解锁 ({n_armed}/{n_online})", f"All Armed ({n_armed}/{n_online})")
         elif n_armed > 0:
             lock_kind, lock_col, lock_bg = 'lock_open', '#FFD740', '#2B2408'
-            arm_str = f"部分解锁 ({n_armed}/{n_online})"
+            arm_str = _i18n_t(f"部分解锁 ({n_armed}/{n_online})", f"Partial Armed ({n_armed}/{n_online})")
         else:
             lock_kind, lock_col, lock_bg = 'lock_closed', '#FF5252', '#2E1014'
-            arm_str = f"集群全部已加锁 (0/{n_online})"
+            arm_str = _i18n_t(f"集群全部已加锁 (0/{n_online})", f"All Disarmed (0/{n_online})")
 
         if n_prot > 0:
-            arm_str += f" · 保护锁{n_prot}"
+            arm_str += _i18n_t(f" · 保护锁{n_prot}", f" · PropLock:{n_prot}")
 
         if 'running' in cc_states:
-            task_str = "任务:运行中"
+            task_str = _i18n_t("任务:运行中", "Mission:Running")
         elif 'paused' in cc_states:
-            task_str = "任务:已暂停"
+            task_str = _i18n_t("任务:已暂停", "Mission:Paused")
         else:
-            task_str = "任务:待命"
+            task_str = _i18n_t("任务:待命", "Mission:Idle")
 
         extras = [task_str]
         if has_form:
-            extras.append(f"编队:{len(self.host._formation_leader_ids)}领/{len(self.host._formation_follower_ids)}从")
+            extras.append(_i18n_t(
+                f"编队:{len(self.host._formation_leader_ids)}领/{len(self.host._formation_follower_ids)}从",
+                f"Form:{len(self.host._formation_leader_ids)}L/{len(self.host._formation_follower_ids)}F",
+            ))
         if any_random:
-            extras.append("随机巡航")
+            extras.append(_i18n_t("随机巡航", "Random"))
         if any_infect:
-            extras.append("灯光传染")
+            extras.append(_i18n_t("灯光传染", "LED Infect"))
         if any_sound:
-            extras.append("声音开启")
+            extras.append(_i18n_t("声音开启", "Sound On"))
         if any_neck:
-            extras.append("摆颈开启")
+            extras.append(_i18n_t("摆颈开启", "Neck On"))
 
         summary_txt = f"{arm_str}   |   " + " · ".join(extras)
         painter.setFont(QFont("DejaVu Sans", 8, QFont.Bold))
         fm = painter.fontMetrics()
-        tw = min(canvas_w - 24, fm.horizontalAdvance(summary_txt) + 42)
+        # 左侧图标区占 29px (x=10..39)，右侧预留圆角与 CJK 字体回退余量 27px，共 +56px
+        tw = min(canvas_w - 24, fm.horizontalAdvance(summary_txt) + 56)
         rect = QRectF(10, 10, tw, 28)
 
         bg = QColor(12, 22, 34, 205) if self._is_dark else QColor(255, 255, 255, 220)
@@ -1569,35 +1680,36 @@ class Usv3DCanvas(QWidget):
 
         draw_qt_vector_badge(painter, 24, 24, 9.0, lock_kind, lock_col, lock_bg, pulse=(any_arm_pend or any_disarm_pend) and not blink_on)
         painter.setPen(text_fg)
-        painter.drawText(QRectF(39, 10, tw - 46, 28), Qt.AlignVCenter | Qt.AlignLeft, summary_txt)
+        painter.drawText(QRectF(39, 10, max(10, tw - 48), 28), Qt.AlignVCenter | Qt.AlignLeft, summary_txt)
 
     def _draw_symbol_legend_card(self, painter: QPainter, canvas_w: int, canvas_h: int, text_fg: QColor):
         """在画布右上角绘制纯几何矢量符号速查图例卡片。"""
         items = [
-            ('lock_open', '#00E676', '#0B2E1B', '已解锁 (Armed / 绿锁打开)'),
-            ('lock_closed', '#FF5252', '#2E1014', '已加锁 (Disarmed / 红锁闭合)'),
-            ('lock_shield', '#FF6D00', '#2C1408', '降落锁桨保护 (需手动解锁)'),
-            ('mode_offboard', '#00E5FF', '#092834', 'OFFBOARD 自主制导模式'),
-            ('mode_hold', '#FFB300', '#2E2208', 'HOLD 定点驻留 / 暂停'),
-            ('mode_stabilized', '#B388FF', '#1F1433', 'STABILIZED / POSCTL 飞控模式'),
-            ('flight_takeoff', '#00E676', '#0A2E1A', '3D 正在起飞 / 高度到位(✔)'),
-            ('flight_land', '#FF9100', '#2E1B08', '3D 正在垂直降落'),
-            ('flight_barrel_roll', '#00E5FF', '#062B38', '海豚正在执行 360° 翻滚机动'),
-            ('role_leader', '#FFD700', '#2E2606', '编队领队(皇冠) / 跟随(>>)'),
-            ('role_departed', '#FF8A65', '#2E1812', '离群独立控制 / 临时让位(<->)'),
-            ('task_orbit', '#FFAB40', '#2E1D08', '盘旋机动 / 同步点(=) / 随机巡航'),
-            ('periph_led_infect', '#00E5FF', '#1A1F28', 'LED 灯光 / 传染外环'),
-            ('periph_sound', '#69F0AE', '#0C2B1D', '声音播报开启 (扬声器)'),
-            ('periph_neck', '#FF80AB', '#2E1220', '颈部摆动开启 (双向摆弧)'),
-            ('alert_warn', '#FF1744', '#330812', '飞控失控保护 / 低电量告警'),
+            ('lock_open', '#00E676', '#0B2E1B', _i18n_t('已解锁 (Armed / 绿锁打开)', 'Armed (Green Open Lock)')),
+            ('lock_closed', '#FF5252', '#2E1014', _i18n_t('已加锁 (Disarmed / 红锁闭合)', 'Disarmed (Red Closed Lock)')),
+            ('lock_shield', '#FF6D00', '#2C1408', _i18n_t('降落锁桨保护 (需手动解锁)', 'Landing Prop-Lock Protection')),
+            ('mode_offboard', '#00E5FF', '#092834', _i18n_t('OFFBOARD 自主制导模式', 'OFFBOARD Autonomous Mode')),
+            ('mode_hold', '#FFB300', '#2E2208', _i18n_t('HOLD 定点驻留 / 暂停', 'HOLD Loiter / Paused')),
+            ('mode_stabilized', '#B388FF', '#1F1433', _i18n_t('STABILIZED / POSCTL 飞控模式', 'STABILIZED / POSCTL Mode')),
+            ('flight_takeoff', '#00E676', '#0A2E1A', _i18n_t('3D 正在起飞 / 高度到位(✔)', '3D Takeoff / Altitude Ready (✔)')),
+            ('flight_land', '#FF9100', '#2E1B08', _i18n_t('3D 正在垂直降落', '3D Vertical Landing')),
+            ('flight_barrel_roll', '#00E5FF', '#062B38', _i18n_t('海豚正在执行 360° 翻滚机动', 'Dolphin 360° Barrel Roll')),
+            ('role_leader', '#FFD700', '#2E2606', _i18n_t('编队领队(皇冠) / 跟随(>>)', 'Formation Leader / Follower (>>)')),
+            ('role_departed', '#FF8A65', '#2E1812', _i18n_t('离群独立控制 / 临时让位(<->)', 'Departed / Yielding (<->)')),
+            ('task_orbit', '#FFAB40', '#2E1D08', _i18n_t('盘旋机动 / 同步点(=) / 随机巡航', 'Orbit / Sync (=) / Random')),
+            ('periph_led_infect', '#00E5FF', '#1A1F28', _i18n_t('LED 灯光 / 传染外环', 'LED Light / Infection Ring')),
+            ('periph_sound', '#69F0AE', '#0C2B1D', _i18n_t('声音播报开启 (扬声器)', 'Sound Active (Speaker)')),
+            ('periph_neck', '#FF80AB', '#2E1220', _i18n_t('颈部摆动开启 (双向摆弧)', 'Neck Swing Active')),
+            ('alert_warn', '#FF1744', '#330812', _i18n_t('飞控失控保护 / 低电量告警', 'Failsafe / Low Battery Alert')),
         ]
         card_w = 246
         row_h = 19
         card_h = 30 + len(items) * row_h + 24
-        x0 = max(10, canvas_w - card_w - 12)
-        y0 = 10
-        if y0 + card_h > canvas_h - 40:
-            card_h = max(120, canvas_h - 50)
+        x0 = max(10, canvas_w - card_w - 14)
+        # 若右上角存在悬浮任务进度 HUD，自动在其下方展开避免重叠
+        y0 = max(10, int(getattr(self.host, 'top_right_hud_bottom', 10)))
+        if y0 + card_h > canvas_h - 32:
+            card_h = max(120, canvas_h - y0 - 24)
 
         bg = QColor(12, 22, 34, 228) if self._is_dark else QColor(250, 252, 255, 238)
         painter.setPen(QPen(QColor(80, 140, 190, 150), 1.2))
@@ -1606,7 +1718,11 @@ class Usv3DCanvas(QWidget):
 
         painter.setFont(QFont("DejaVu Sans", 8, QFont.Bold))
         painter.setPen(QColor("#00E5FF") if self._is_dark else QColor("#1F618D"))
-        painter.drawText(QRectF(x0 + 10, y0 + 5, card_w - 20, 18), Qt.AlignVCenter | Qt.AlignLeft, "态势图形符号图例 (点击[图例]收起)")
+        painter.drawText(
+            QRectF(x0 + 10, y0 + 5, card_w - 20, 18),
+            Qt.AlignVCenter | Qt.AlignLeft,
+            _i18n_t("态势图形符号图例 (点击[图例]收起)", "Symbol Legend (Click [Legend] to hide)"),
+        )
 
         painter.setFont(QFont("DejaVu Sans", 8))
         for idx, (kind, fg, bbg, desc) in enumerate(items):
@@ -1623,7 +1739,7 @@ class Usv3DCanvas(QWidget):
         painter.drawText(
             QRectF(x0 + 10, y0 + card_h - 20, card_w - 16, 16),
             Qt.AlignVCenter | Qt.AlignLeft,
-            "虚线圆 R≤: 船0.8m | 球1.5m | 豚2.8m | 艇8.0m",
+            _i18n_t("虚线圆 R≤: 船0.8m | 球1.5m | 豚2.8m | 艇8.0m", "Reach R≤: USV 0.8m | Sph 1.5m | Dol 2.8m | Air 8m"),
         )
 
     def _draw_segment_3d(self, painter: QPainter, p0, p1, cam_basis):
@@ -1818,74 +1934,125 @@ class UsvPlotWindow(QWidget):
         self.usv_selected_callback = None
 
         # ========== Top 3D / 2D Situational Control Bar ==========
-        ctrl_frame = QFrame(self)
-        ctrl_layout = QHBoxLayout(ctrl_frame)
+        self.ctrl_frame = QFrame(self)
+        self.ctrl_frame.setObjectName("plotCtrlBar")
+        ctrl_layout = QHBoxLayout(self.ctrl_frame)
         ctrl_layout.setContentsMargins(8, 4, 8, 4)
-        ctrl_layout.setSpacing(6)
+        ctrl_layout.setSpacing(8)
+
+        def _make_vsep():
+            sep = QFrame(self.ctrl_frame)
+            sep.setObjectName("plotCtrlSep")
+            sep.setFrameShape(QFrame.VLine)
+            sep.setFixedWidth(1)
+            sep.setFixedHeight(20)
+            return sep
+
+        # ── 分组 1：视图模式分段切换（3D / 2D）──
+        self._mode_seg_frame = QFrame(self.ctrl_frame)
+        self._mode_seg_frame.setObjectName("plotModeSegment")
+        mode_seg_layout = QHBoxLayout(self._mode_seg_frame)
+        mode_seg_layout.setContentsMargins(2, 2, 2, 2)
+        mode_seg_layout.setSpacing(2)
 
         self.btn_mode_3d = QPushButton("🌐 3D 立体态势")
+        self.btn_mode_3d.setObjectName("plotModeBtn")
         self.btn_mode_3d.setCheckable(True)
         self.btn_mode_3d.setChecked(True)
+        self.btn_mode_3d.setFixedHeight(26)
         self.btn_mode_3d.clicked.connect(lambda: self.set_view_mode('3d'))
-        ctrl_layout.addWidget(self.btn_mode_3d)
+        mode_seg_layout.addWidget(self.btn_mode_3d)
 
         self.btn_mode_2d = QPushButton("🗺️ 2D 平面视图")
+        self.btn_mode_2d.setObjectName("plotModeBtn")
         self.btn_mode_2d.setCheckable(True)
+        self.btn_mode_2d.setFixedHeight(26)
         self.btn_mode_2d.clicked.connect(lambda: self.set_view_mode('2d'))
-        ctrl_layout.addWidget(self.btn_mode_2d)
+        mode_seg_layout.addWidget(self.btn_mode_2d)
+        ctrl_layout.addWidget(self._mode_seg_frame)
 
-        # 3D 预设相机按钮组
-        self._cam_btn_container = QWidget(self)
+        # ── 分组 2：3D 预设相机视角组（2D 模式下自动隐藏）──
+        self._cam_btn_container = QFrame(self.ctrl_frame)
+        self._cam_btn_container.setObjectName("plotSubGroup")
         cam_layout = QHBoxLayout(self._cam_btn_container)
-        cam_layout.setContentsMargins(4, 0, 4, 0)
+        cam_layout.setContentsMargins(4, 2, 4, 2)
         cam_layout.setSpacing(4)
 
         self.btn_preset_iso = QPushButton("斜视")
+        self.btn_preset_iso.setObjectName("plotCamBtn")
+        self.btn_preset_iso.setFixedHeight(26)
         self.btn_preset_iso.setToolTip("恢复标准 3D 斜视透视角")
         self.btn_preset_iso.clicked.connect(lambda: self.canvas_3d.set_view_preset('3d'))
         cam_layout.addWidget(self.btn_preset_iso)
 
         self.btn_preset_top = QPushButton("俯视XY")
+        self.btn_preset_top.setObjectName("plotCamBtn")
+        self.btn_preset_top.setFixedHeight(26)
         self.btn_preset_top.setToolTip("正交俯视水面 (XY)")
         self.btn_preset_top.clicked.connect(lambda: self.canvas_3d.set_view_preset('top'))
         cam_layout.addWidget(self.btn_preset_top)
 
         self.btn_preset_xz = QPushButton("正视XZ")
+        self.btn_preset_xz.setObjectName("plotCamBtn")
+        self.btn_preset_xz.setFixedHeight(26)
         self.btn_preset_xz.setToolTip("观察东西-高度分层剖面 (XZ)")
         self.btn_preset_xz.clicked.connect(lambda: self.canvas_3d.set_view_preset('front_xz'))
         cam_layout.addWidget(self.btn_preset_xz)
 
         self.btn_preset_fit = QPushButton("🔍 全景")
+        self.btn_preset_fit.setObjectName("plotCamBtn")
+        self.btn_preset_fit.setFixedHeight(26)
         self.btn_preset_fit.setToolTip("自适应包含所有在线载具与三维航线")
         self.btn_preset_fit.clicked.connect(lambda: self.canvas_3d.fit_scene())
         cam_layout.addWidget(self.btn_preset_fit)
 
         ctrl_layout.addWidget(self._cam_btn_container)
 
+        ctrl_layout.addWidget(_make_vsep())
+
+        # ── 分组 3：交互下发 ──
         self.btn_quick_3d_goal = QPushButton("🎯 下发三维目标")
+        self.btn_quick_3d_goal.setObjectName("plotGoalBtn")
+        self.btn_quick_3d_goal.setFixedHeight(28)
         self.btn_quick_3d_goal.setToolTip("直接向选中或指定个体发送 (X, Y, Z, Yaw) 三维导航目标")
         self.btn_quick_3d_goal.clicked.connect(lambda: self.open_send_3d_target_dialog())
         ctrl_layout.addWidget(self.btn_quick_3d_goal)
 
+        ctrl_layout.addWidget(_make_vsep())
+
+        # ── 分组 4：图层与图例开关 ──
+        self._layer_group_frame = QFrame(self.ctrl_frame)
+        self._layer_group_frame.setObjectName("plotSubGroup")
+        layer_layout = QHBoxLayout(self._layer_group_frame)
+        layer_layout.setContentsMargins(4, 2, 4, 2)
+        layer_layout.setSpacing(4)
+
         self.btn_toggle_symbols = QPushButton("❖ 状态符号")
+        self.btn_toggle_symbols.setObjectName("plotToggleBtn")
         self.btn_toggle_symbols.setCheckable(True)
         self.btn_toggle_symbols.setChecked(True)
+        self.btn_toggle_symbols.setFixedHeight(26)
         self.btn_toggle_symbols.setToolTip("显示/隐藏载具小锁(解锁/加锁/保护锁)、飞控模式、起降、编队、外设及机架到达阈值圈")
         self.btn_toggle_symbols.clicked.connect(self._on_toggle_status_symbols)
-        ctrl_layout.addWidget(self.btn_toggle_symbols)
+        layer_layout.addWidget(self.btn_toggle_symbols)
 
         self.btn_toggle_legend = QPushButton("❔ 符号图例")
+        self.btn_toggle_legend.setObjectName("plotToggleBtn")
         self.btn_toggle_legend.setCheckable(True)
         self.btn_toggle_legend.setChecked(False)
+        self.btn_toggle_legend.setFixedHeight(26)
         self.btn_toggle_legend.setToolTip("展开/收起右上角图形状态符号与机架到达阈值速查图例")
         self.btn_toggle_legend.clicked.connect(self._on_toggle_symbol_legend)
-        ctrl_layout.addWidget(self.btn_toggle_legend)
+        layer_layout.addWidget(self.btn_toggle_legend)
+
+        ctrl_layout.addWidget(self._layer_group_frame)
 
         ctrl_layout.addStretch(1)
 
         self.info_label = QLabel("Waiting for data...")
+        self.info_label.setObjectName("plotStatusBadge")
         ctrl_layout.addWidget(self.info_label)
-        main_layout.addWidget(ctrl_frame)
+        main_layout.addWidget(self.ctrl_frame)
 
         # ========== Stacked View: [0] 3D Situational Canvas, [1] 2D Matplotlib ==========
         self.view_stack = QStackedWidget(self)
@@ -2087,13 +2254,21 @@ class UsvPlotWindow(QWidget):
         """
         self.setStyleSheet(style_sheet)
         
-        # Update Info Label specifically if needed
-        if hasattr(self, 'info_label'):
-             self.info_label.setStyleSheet(f"color: {fg_color}; font-weight: bold;")
-
-        # Update Toolbar
+        # Update Toolbar (深色模式下用浅钢蓝底保证内置深色图标清晰可读)
         if hasattr(self, 'toolbar'):
-             self.toolbar.setStyleSheet(f"background-color: {mpl_toolbar_bg}; border: none; color: {fg_color};")
+            if is_dark:
+                self.toolbar.setStyleSheet(
+                    "QToolBar { background-color: #7c90a6; border: none; border-bottom: 1px solid #1e3a5f; spacing: 3px; }"
+                    "QToolBar QToolButton { background: transparent; border-radius: 3px; padding: 2px; }"
+                    "QToolBar QToolButton:hover { background-color: rgba(255, 255, 255, 65); }"
+                    "QToolBar QToolButton:checked { background-color: rgba(0, 242, 255, 85); }"
+                    "QToolBar QLabel { color: #0c1724; font-family: 'Consolas', 'DejaVu Sans Mono', monospace; font-size: 9pt; font-weight: 600; background: transparent; }"
+                )
+            else:
+                self.toolbar.setStyleSheet(
+                    "QToolBar { background-color: #e6eef7; border: none; border-bottom: 1px solid #bfd6ee; spacing: 3px; }"
+                    "QToolBar QLabel { color: #1f364d; font-family: 'Consolas', 'DejaVu Sans Mono', monospace; font-size: 9pt; background: transparent; }"
+                )
 
         if hasattr(self, 'canvas_3d'):
              self.canvas_3d.set_dark_mode(is_dark)
@@ -2127,42 +2302,202 @@ class UsvPlotWindow(QWidget):
                     self.canvas.draw_idle()
 
     def _refresh_mode_btn_styles(self, is_dark: bool = True):
-        active_style = (
-            "QPushButton { background-color: #16a085; color: #ffffff; border: 1px solid #1abc9c; "
-            "padding: 4px 10px; border-radius: 4px; font-size: 10pt; font-weight: bold; }"
-        )
-        inactive_bg = "#34495e" if is_dark else "#dce4ec"
-        inactive_fg = "#ecf0f1" if is_dark else "#2c3e50"
-        inactive_style = (
-            f"QPushButton {{ background-color: {inactive_bg}; color: {inactive_fg}; border: none; "
-            f"padding: 4px 10px; border-radius: 4px; font-size: 10pt; font-weight: bold; }}"
-            f"QPushButton:hover {{ background-color: #2980b9; color: #ffffff; }}"
-        )
-        sub_style = (
-            f"QPushButton {{ background-color: {inactive_bg}; color: {inactive_fg}; border: none; "
-            f"padding: 3px 8px; border-radius: 4px; font-size: 10pt; }}"
-            f"QPushButton:hover {{ background-color: #3498db; color: #ffffff; }}"
-        )
-        goal_style = (
-            "QPushButton { background-color: #e67e22; color: #ffffff; border: none; "
-            "padding: 4px 10px; border-radius: 4px; font-size: 10pt; font-weight: bold; }"
-            "QPushButton:hover { background-color: #d35400; }"
-        )
+        """统一渲染视图控制栏的分段按钮、相机预设、目标下发与状态徽章（与主 HUD 视觉统一）"""
+        if not hasattr(self, 'ctrl_frame'):
+            return
+        if is_dark:
+            self.ctrl_frame.setStyleSheet("""
+                QFrame#plotCtrlBar {
+                    background-color: #0d1624;
+                    border: 1px solid #1b324e;
+                    border-radius: 6px;
+                }
+                QFrame#plotModeSegment, QFrame#plotSubGroup {
+                    background-color: rgba(18, 33, 52, 180);
+                    border: 1px solid #223f63;
+                    border-radius: 5px;
+                }
+                QFrame#plotCtrlSep {
+                    background-color: #2b4c6f;
+                    border: none;
+                }
+                QPushButton#plotModeBtn {
+                    background-color: transparent;
+                    color: #9fbcd6;
+                    border: 1px solid transparent;
+                    border-radius: 4px;
+                    padding: 2px 10px;
+                    font-size: 9.5pt;
+                    font-weight: 600;
+                }
+                QPushButton#plotModeBtn:hover {
+                    background-color: rgba(79, 195, 247, 35);
+                    color: #ffffff;
+                }
+                QPushButton#plotModeBtn:checked {
+                    background-color: #005f73;
+                    color: #00f2ff;
+                    border: 1px solid #00d4ff;
+                    font-weight: 700;
+                }
+                QPushButton#plotCamBtn {
+                    background-color: #16263a;
+                    color: #cfe4f5;
+                    border: 1px solid #284666;
+                    border-radius: 4px;
+                    padding: 2px 8px;
+                    font-size: 9pt;
+                    font-weight: 600;
+                }
+                QPushButton#plotCamBtn:hover {
+                    background-color: #1f3652;
+                    border-color: #4fc3f7;
+                    color: #ffffff;
+                }
+                QPushButton#plotGoalBtn {
+                    background-color: rgba(168, 86, 16, 130);
+                    color: #ffe0b2;
+                    border: 1px solid #e68a2e;
+                    border-radius: 5px;
+                    padding: 2px 11px;
+                    font-size: 9.5pt;
+                    font-weight: 700;
+                }
+                QPushButton#plotGoalBtn:hover {
+                    background-color: rgba(212, 114, 24, 195);
+                    border-color: #ffb74d;
+                    color: #ffffff;
+                }
+                QPushButton#plotToggleBtn {
+                    background-color: #16263a;
+                    color: #a9c4dc;
+                    border: 1px solid #284666;
+                    border-radius: 4px;
+                    padding: 2px 9px;
+                    font-size: 9pt;
+                    font-weight: 600;
+                }
+                QPushButton#plotToggleBtn:hover {
+                    border-color: #4fc3f7;
+                    color: #ffffff;
+                }
+                QPushButton#plotToggleBtn:checked {
+                    background-color: rgba(0, 119, 168, 145);
+                    color: #aef7ff;
+                    border: 1px solid #00d4ff;
+                }
+                QLabel#plotStatusBadge {
+                    background-color: rgba(16, 32, 50, 190);
+                    color: #8fd8f8;
+                    border: 1px solid #224163;
+                    border-radius: 4px;
+                    padding: 3px 10px;
+                    font-family: "Consolas", "DejaVu Sans Mono", monospace;
+                    font-size: 9pt;
+                    font-weight: 600;
+                }
+            """)
+        else:
+            self.ctrl_frame.setStyleSheet("""
+                QFrame#plotCtrlBar {
+                    background-color: #eef4fb;
+                    border: 1px solid #c3d6ea;
+                    border-radius: 6px;
+                }
+                QFrame#plotModeSegment, QFrame#plotSubGroup {
+                    background-color: #f9fcff;
+                    border: 1px solid #cddff2;
+                    border-radius: 5px;
+                }
+                QFrame#plotCtrlSep {
+                    background-color: #c5d6e8;
+                    border: none;
+                }
+                QPushButton#plotModeBtn {
+                    background-color: transparent;
+                    color: #425b76;
+                    border: 1px solid transparent;
+                    border-radius: 4px;
+                    padding: 2px 10px;
+                    font-size: 9.5pt;
+                    font-weight: 600;
+                }
+                QPushButton#plotModeBtn:hover {
+                    background-color: #e3f0ff;
+                    color: #005a9e;
+                }
+                QPushButton#plotModeBtn:checked {
+                    background-color: #0078d7;
+                    color: #ffffff;
+                    border: 1px solid #005a9e;
+                    font-weight: 700;
+                }
+                QPushButton#plotCamBtn {
+                    background-color: #ffffff;
+                    color: #243b53;
+                    border: 1px solid #b8cfe5;
+                    border-radius: 4px;
+                    padding: 2px 8px;
+                    font-size: 9pt;
+                    font-weight: 600;
+                }
+                QPushButton#plotCamBtn:hover {
+                    background-color: #edf5ff;
+                    border-color: #0078d7;
+                    color: #005a9e;
+                }
+                QPushButton#plotGoalBtn {
+                    background-color: #fff3e0;
+                    color: #a84b00;
+                    border: 1px solid #f59e42;
+                    border-radius: 5px;
+                    padding: 2px 11px;
+                    font-size: 9.5pt;
+                    font-weight: 700;
+                }
+                QPushButton#plotGoalBtn:hover {
+                    background-color: #ffe0b2;
+                    border-color: #e67e22;
+                }
+                QPushButton#plotToggleBtn {
+                    background-color: #ffffff;
+                    color: #334e68;
+                    border: 1px solid #b8cfe5;
+                    border-radius: 4px;
+                    padding: 2px 9px;
+                    font-size: 9pt;
+                    font-weight: 600;
+                }
+                QPushButton#plotToggleBtn:hover {
+                    border-color: #0078d7;
+                    color: #005a9e;
+                }
+                QPushButton#plotToggleBtn:checked {
+                    background-color: #d9ecff;
+                    color: #005a9e;
+                    border: 1px solid #0078d7;
+                }
+                QLabel#plotStatusBadge {
+                    background-color: #ffffff;
+                    color: #1f364d;
+                    border: 1px solid #c3d6ea;
+                    border-radius: 4px;
+                    padding: 3px 10px;
+                    font-family: "Consolas", "DejaVu Sans Mono", monospace;
+                    font-size: 9pt;
+                    font-weight: 600;
+                }
+            """)
+
         is_3d = getattr(self, 'view_mode', '3d') == '3d'
         if hasattr(self, 'btn_mode_3d'):
-            self.btn_mode_3d.setStyleSheet(active_style if is_3d else inactive_style)
+            self.btn_mode_3d.setChecked(is_3d)
         if hasattr(self, 'btn_mode_2d'):
-            self.btn_mode_2d.setStyleSheet(inactive_style if is_3d else active_style)
-        for attr in ('btn_preset_iso', 'btn_preset_top', 'btn_preset_xz', 'btn_preset_fit'):
-            btn = getattr(self, attr, None)
-            if btn:
-                btn.setStyleSheet(sub_style)
-        if hasattr(self, 'btn_quick_3d_goal'):
-            self.btn_quick_3d_goal.setStyleSheet(goal_style)
+            self.btn_mode_2d.setChecked(not is_3d)
         if hasattr(self, 'btn_toggle_symbols'):
-            self.btn_toggle_symbols.setStyleSheet(active_style if getattr(self, 'show_status_symbols', True) else inactive_style)
+            self.btn_toggle_symbols.setChecked(bool(getattr(self, 'show_status_symbols', True)))
         if hasattr(self, 'btn_toggle_legend'):
-            self.btn_toggle_legend.setStyleSheet(active_style if getattr(self, 'show_symbol_legend', False) else sub_style)
+            self.btn_toggle_legend.setChecked(bool(getattr(self, 'show_symbol_legend', False)))
 
     def _on_toggle_status_symbols(self, checked: bool):
         self.show_status_symbols = bool(checked)
@@ -2174,6 +2509,39 @@ class UsvPlotWindow(QWidget):
         self.show_symbol_legend = bool(checked)
         self._refresh_mode_btn_styles(getattr(self.canvas_3d, '_is_dark', True))
         self.update_plot()
+
+    def set_toolbar_visible(self, visible: bool):
+        """显示或隐藏 3D/2D 态势图顶部控制条（沉浸模式默认隐藏以最大化运动画布）"""
+        if hasattr(self, 'ctrl_frame') and self.ctrl_frame is not None:
+            self.ctrl_frame.setVisible(bool(visible))
+
+    def apply_language(self, lang: str):
+        """热切换态势图工具栏语言 (zh / en)"""
+        from gs_gui.i18n import tr
+        if hasattr(self, 'btn_mode_3d'):
+            self.btn_mode_3d.setText(tr('plot_3d', lang))
+        if hasattr(self, 'btn_mode_2d'):
+            self.btn_mode_2d.setText(tr('plot_2d', lang))
+        if hasattr(self, 'btn_preset_iso'):
+            self.btn_preset_iso.setText(tr('plot_iso', lang))
+        if hasattr(self, 'btn_preset_top'):
+            self.btn_preset_top.setText(tr('plot_top', lang))
+        if hasattr(self, 'btn_preset_xz'):
+            self.btn_preset_xz.setText(tr('plot_xz', lang))
+        if hasattr(self, 'btn_preset_fit'):
+            self.btn_preset_fit.setText(tr('plot_fit', lang))
+        if hasattr(self, 'btn_quick_3d_goal'):
+            self.btn_quick_3d_goal.setText(tr('plot_goal', lang))
+        if hasattr(self, 'btn_toggle_symbols'):
+            self.btn_toggle_symbols.setText(tr('plot_symbols', lang))
+        if hasattr(self, 'btn_toggle_legend'):
+            self.btn_toggle_legend.setText(tr('plot_legend', lang))
+        if hasattr(self, 'canvas_3d'):
+            self.canvas_3d.update()
+        try:
+            self.update_plot()
+        except Exception:
+            pass
 
     def set_view_mode(self, mode: str):
         self.view_mode = '2d' if str(mode).lower() == '2d' else '3d'
@@ -2505,7 +2873,19 @@ class UsvPlotWindow(QWidget):
                         pass
             if s.lower() == 'black':
                 return _contrast_color_against_axes()
-            return s
+            # 兼容 XML 数字型 LED 模式编号 (如 led="1" / "2" / "3")，映射为高对比度预设颜色
+            if s.isdigit():
+                led_palette = {
+                    '1': '#00E5FF',
+                    '2': '#FFD740',
+                    '3': '#FF6E40',
+                    '4': '#69F0AE',
+                    '5': '#CE93D8',
+                }
+                return led_palette.get(s, _contrast_color_against_axes())
+            # 兜底校验是否为合法 matplotlib 颜色，杜绝非法值导致 scatter 报错
+            from matplotlib.colors import is_color_like
+            return s if is_color_like(s) else None
         except Exception:
             return None
 
@@ -2719,7 +3099,8 @@ class UsvPlotWindow(QWidget):
         else:
             ylim = self.ax.get_ylim()
             grid_spacing = abs(ylim[1] - ylim[0]) / 5.0  # 估算
-        new_mode = 'polygon' if grid_spacing <= 2.0 else 'scatter'
+        # 始终使用 1:1 真实米制多边形渲染，确保 28m 飞艇 / 5m 海豚 / 1.8m 飞行球 / 0.6m 无人船比例真实可辨
+        new_mode = 'polygon'
         
         # 切换模式时, 移除所有旧的 USV 标记
         if self._usv_render_mode is not None and new_mode != self._usv_render_mode:
@@ -2768,10 +3149,24 @@ class UsvPlotWindow(QWidget):
             edge_width = 2.5 if is_leader else 1.2
             
             if self._usv_render_mode == 'polygon':
-                # ===== 模式A: Polygon (1:1真实尺寸, grid≤2m) =====
+                # ===== 模式A: Polygon (各机架严格 1:1 真实米制尺寸) =====
+                vt_poly = str(usv.get('vehicle_type', '') or '').strip().lower()
+                if vt_poly in ('bionic_airship', 'airship'):
+                    # 28.0m x 7.0m 飞艇梭形轮廓
+                    base_v = np.array([[14.0, 0.0], [5.0, 3.5], [-10.0, 2.8], [-14.0, 0.0], [-10.0, -2.8], [5.0, -3.5]])
+                elif vt_poly in ('bionic_dolphin', 'dolphin'):
+                    # 5.0m x 1.0m 海豚轮廓
+                    base_v = np.array([[2.5, 0.0], [0.5, 0.5], [-2.5, 0.6], [-2.0, 0.0], [-2.5, -0.6], [0.5, -0.5]])
+                elif vt_poly in ('flying_sphere', 'vector_sphere', 'sphere', 'uav'):
+                    # Ø1.80m (R=0.90m) 圆形球体
+                    angs = np.linspace(0.0, 2.0 * pi, 16, endpoint=False)
+                    base_v = np.column_stack([0.90 * np.cos(angs), 0.90 * np.sin(angs)])
+                else:
+                    # 0.60m x 0.30m 无人船
+                    base_v = self._usv_base_verts
                 cos_y, sin_y = cos(yaw), sin(yaw)
                 rot_matrix = np.array([[cos_y, -sin_y], [sin_y, cos_y]])
-                rotated_verts = self._usv_base_verts @ rot_matrix.T + np.array([x, y])
+                rotated_verts = base_v @ rot_matrix.T + np.array([x, y])
                 
                 if usv_id not in self.artists['usv_polys']:
                     poly = MplPolygon(rotated_verts, closed=True,
@@ -3045,13 +3440,26 @@ class UsvPlotWindow(QWidget):
                     role_prefix = "[离] "
                 mode_short = str(usv.get('mode', '') or '').strip().upper()
                 mode_tag_2d = f" · {mode_short[:4]}" if mode_short and mode_short not in ('UNKNOWN', 'N/A') else ""
+                vt_2d = str(usv.get('vehicle_type', '') or '').strip().lower()
+                pm_2d = str(usv.get('platform_mode', '') or '').strip().lower()
+                alt_tag_2d = (
+                    f" Z:{z:+.1f}m"
+                    if (abs(z) > 0.08 or pm_2d == '3d' or vt_2d in ('bionic_airship', 'airship', 'bionic_dolphin', 'dolphin', 'flying_sphere', 'vector_sphere', 'sphere', 'uav'))
+                    else ""
+                )
+                vel_2d = (usv.get('velocity', {}) or {}).get('linear', {}) or {}
+                vx_2d = float(vel_2d.get('x', 0.0) or 0.0)
+                vy_2d = float(vel_2d.get('y', 0.0) or 0.0)
+                vz_2d = float(vel_2d.get('z', 0.0) or 0.0)
+                spd_2d = (vx_2d * vx_2d + vy_2d * vy_2d + (vz_2d * vz_2d if alt_tag_2d else 0.0)) ** 0.5
+                spd_tag_2d = f" V:{spd_2d:.1f}m/s"
                 roll_tag_2d = ""
                 if is_rolling_2d:
                     roll_tag_2d = " · [翻滚+]" if roll_dir_2d >= 0 else " · [翻滚-]"
                     label_color = '#00E5FF' if roll_dir_2d >= 0 else '#FF80AB'
                 elif bool(usv.get('yielding_active', False)):
                     roll_tag_2d = " · [让位]"
-                label_str = f"{role_prefix}{clean_id}{mode_tag_2d}{roll_tag_2d}"
+                label_str = f"{role_prefix}{clean_id}{alt_tag_2d}{spd_tag_2d}{mode_tag_2d}{roll_tag_2d}"
                 lbl_trans = offset_copy(self.ax.transData, fig=self.figure, x=0.0, y=13.0, units='points')
                 bd_2d = ('#00E5FF' if roll_dir_2d >= 0 else '#FF4081') if is_rolling_2d else (
                     '#00E676' if bool(usv.get('armed', False)) else '#FF5252'
@@ -3105,12 +3513,23 @@ class UsvPlotWindow(QWidget):
         if getattr(self, 'show_status_symbols', True):
             n_on = len(online_now)
             n_arm = sum(1 for u in online_now if bool(u.get('armed', False)))
-            arm_hdr = f"[已解锁 {n_arm}/{n_on}]" if n_arm > 0 else f"[已加锁 0/{n_on}]"
+            arm_hdr = (
+                _i18n_t(f"[已解锁 {n_arm}/{n_on}]", f"[Armed {n_arm}/{n_on}]")
+                if n_arm > 0
+                else _i18n_t(f"[已加锁 0/{n_on}]", f"[Disarmed 0/{n_on}]")
+            )
             cc_st = {str(u.get('cluster_task_state') or 'idle').lower() for u in online_now}
-            t_hdr = "任务:运行中" if 'running' in cc_st else ("任务:已暂停" if 'paused' in cc_st else "任务:待命")
+            t_hdr = (
+                _i18n_t("任务:运行中", "Mission:Running")
+                if 'running' in cc_st
+                else (_i18n_t("任务:已暂停", "Mission:Paused") if 'paused' in cc_st else _i18n_t("任务:待命", "Mission:Idle"))
+            )
             banner_2d_txt = f"{arm_hdr}  |  {t_hdr}"
             if self._formation_leader_ids:
-                banner_2d_txt += f"  |  编队:{len(self._formation_leader_ids)}领/{len(self._formation_follower_ids)}从"
+                banner_2d_txt += _i18n_t(
+                    f"  |  编队:{len(self._formation_leader_ids)}领/{len(self._formation_follower_ids)}从",
+                    f"  |  Form:{len(self._formation_leader_ids)}L/{len(self._formation_follower_ids)}F",
+                )
             b_edge = '#00E676' if (n_on > 0 and n_arm == n_on) else ('#FFD740' if n_arm > 0 else '#FF5252')
             if self.artists['cluster_banner_2d'] is None:
                 self.artists['cluster_banner_2d'] = self.ax.text(
@@ -3131,24 +3550,42 @@ class UsvPlotWindow(QWidget):
             self.artists['cluster_banner_2d'].set_visible(False)
 
         if getattr(self, 'show_symbol_legend', False):
-            leg_txt = (
-                "【图形状态符号图例】\n"
-                "● 绿开锁 / 绿实圈 : 已解锁 (Armed)\n"
-                "● 红闭锁 / 红虚圈 : 已加锁 (Disarmed)\n"
-                "● 橙闭锁 / 点划圈 : 降落锁桨保护\n"
-                "● > 蓝青 : OFFBOARD   ■ 琥珀 : HOLD\n"
-                "● ▲ 绿 / ▼ 橙 : 3D起飞 / 降落\n"
-                "● ↻ 青 / 粉外圈 : 海豚实时翻滚中\n"
-                "● ★ 金色 : 编队领队   ◆ 天蓝 : 跟随\n"
-                "● 虚线圆 R≤ : 船0.8m 球1.5m 豚2.8m 艇8.0m"
+            leg_txt = _i18n_t(
+                (
+                    "【图形状态符号图例】\n"
+                    "● 绿开锁 / 绿实圈 : 已解锁 (Armed)\n"
+                    "● 红闭锁 / 红虚圈 : 已加锁 (Disarmed)\n"
+                    "● 橙闭锁 / 点划圈 : 降落锁桨保护\n"
+                    "● > 蓝青 : OFFBOARD   ■ 琥珀 : HOLD\n"
+                    "● ▲ 绿 / ▼ 橙 : 3D起飞 / 降落\n"
+                    "● ↻ 青 / 粉外圈 : 海豚实时翻滚中\n"
+                    "● ★ 金色 : 编队领队   ◆ 天蓝 : 跟随\n"
+                    "● 虚线圆 R≤ : 船0.8m 球1.5m 豚2.8m 艇8.0m"
+                ),
+                (
+                    "[Status Symbol Legend]\n"
+                    "● Green Lock / Ring : Armed\n"
+                    "● Red Lock / Dashed : Disarmed\n"
+                    "● Orange Lock : Landing Prop-Lock\n"
+                    "● > Cyan : OFFBOARD   ■ Amber : HOLD\n"
+                    "● ▲ Green / ▼ Orange : 3D Takeoff / Land\n"
+                    "● ↻ Cyan / Pink : Dolphin Barrel Roll\n"
+                    "● ★ Gold : Leader   ◆ Blue : Follower\n"
+                    "● Dashed R≤ : USV 0.8m Sph 1.5m Dol 2.8m Air 8m"
+                ),
             )
+            # 2D 模式下自动避让右上角悬浮任务进度 HUD
+            top_px = int(getattr(self, 'top_right_hud_bottom', 10))
+            canvas_h_px = max(200, self.canvas.height())
+            y_axes = max(0.55, min(0.975, 1.0 - max(0, top_px - 34) / float(canvas_h_px) - 0.02))
             if self.artists['legend_box_2d'] is None:
                 self.artists['legend_box_2d'] = self.ax.text(
-                    0.985, 0.975, leg_txt, transform=self.ax.transAxes,
+                    0.985, y_axes, leg_txt, transform=self.ax.transAxes,
                     fontsize=8, color='#ECF0F1', va='top', ha='right', zorder=20,
                     bbox=dict(facecolor='#101C28', alpha=0.90, edgecolor='#3498DB', linewidth=1.1, boxstyle='round,pad=0.45')
                 )
             else:
+                self.artists['legend_box_2d'].set_position((0.985, y_axes))
                 self.artists['legend_box_2d'].set_visible(True)
         elif self.artists['legend_box_2d'] is not None:
             self.artists['legend_box_2d'].set_visible(False)
@@ -3179,7 +3616,11 @@ class UsvPlotWindow(QWidget):
 
         preview_count = sum(len(pts) for pts in self.preview_trails.values()) if hasattr(self, 'preview_trails') else 0
         mode_tag = "3D" if getattr(self, 'view_mode', '3d') == '3d' else f"2D ({'Auto' if self.auto_scale else 'Manual'})"
-        self.info_label.setText(f"[{mode_tag}] 在线: {len(active_usv_ids)} | 预览点: {preview_count} | {datetime.datetime.now().strftime('%H:%M:%S')}")
+        now_str = datetime.datetime.now().strftime('%H:%M:%S')
+        self.info_label.setText(_i18n_t(
+            f"[{mode_tag}] 在线: {len(active_usv_ids)} | 预览点: {preview_count} | {now_str}",
+            f"[{mode_tag}] Online: {len(active_usv_ids)} | Preview: {preview_count} | {now_str}",
+        ))
 
         if getattr(self, 'view_mode', '3d') == '3d' and hasattr(self, 'canvas_3d'):
             self.canvas_3d.update()

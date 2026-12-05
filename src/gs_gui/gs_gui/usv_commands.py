@@ -5,7 +5,9 @@ USV 命令处理模块。
 支持集群与离群的批量指令下发。
 """
 
+import json
 import logging
+import time
 from typing import List, Dict, Any, Callable, Optional, Tuple
 from PyQt5.QtCore import QTimer, QObject
 from PyQt5.QtWidgets import QColorDialog
@@ -150,19 +152,110 @@ class USVCommandHandler(QObject):
         self.ros_signal.str_command.emit('neck_stop')
         self.append_info("🦒 发送指令: 颈部停止")
 
-    # ============== LED 控制 ==============
+    # ============== LED 控制与集群时空光场 ==============
+    def _emit_led_scene(self, payload: Dict[str, Any], label: str) -> None:
+        """发送带全局同步时间戳的集群 LED 光场指令（机载端零带宽同步演算）。"""
+        self._stop_rainbow_cycle()
+        data = dict(payload)
+        data.setdefault('start_time', time.time())
+        self.ros_signal.str_command.emit(json.dumps(data, ensure_ascii=False))
+        self.append_info(f"✨ 发送集群光场: {label}")
+
     def led_color_switching(self) -> bool:
-        """切换彩虹循环状态。"""
-        if self._rainbow_timer.isActive():
-            self._rainbow_timer.stop()
-            self.append_info("🌈 LED 彩虹循环已停止")
+        """切换同步彩虹流光（基于全局时钟，不再由 GUI 定时器轮询刷屏）。"""
+        if getattr(self, '_rainbow_active', False):
+            self._rainbow_active = False
+            self.led_off()
+            self.append_info("🌈 LED 彩虹流光已停止")
             return False
-        
-        self._rainbow_index = 0
-        self._send_next_rainbow_color()
-        self._rainbow_timer.start()
-        self.append_info("🌈 LED 彩虹循环已启动 (5s 步进)")
+
+        self._rainbow_active = True
+        self._emit_led_scene(
+            {'effect': 'gradient_flow', 'palette': 'rainbow', 'period_s': 8.0},
+            "同步彩虹流光 (gradient_flow)",
+        )
         return True
+
+    def led_ripple_3d(
+        self,
+        origin: Tuple[float, float, float] = (0.0, 0.0, 0.0),
+        palette: str = 'aurora',
+        wave_speed: float = 4.0,
+        wavelength: float = 14.0,
+    ) -> None:
+        """触发 3D 球面涟漪光场（向水面与高空立体扩散）。"""
+        self._emit_led_scene(
+            {
+                'effect': 'ripple_3d',
+                'palette': palette,
+                'origin': list(origin),
+                'wave_speed': float(wave_speed),
+                'wavelength': float(wavelength),
+            },
+            f"3D 立体涟漪 ({palette})",
+        )
+
+    def led_spatial_wave(
+        self,
+        direction: Tuple[float, float, float] = (1.0, 0.0, 0.0),
+        palette: str = 'cyber',
+        wave_speed: float = 5.0,
+        wavelength: float = 16.0,
+    ) -> None:
+        """触发海空空间扫光。"""
+        self._emit_led_scene(
+            {
+                'effect': 'spatial_wave',
+                'palette': palette,
+                'direction': list(direction),
+                'wave_speed': float(wave_speed),
+                'wavelength': float(wavelength),
+            },
+            f"海空空间扫光 ({palette})",
+        )
+
+    def led_aurora_altitude(self, palette: str = 'aurora', period_s: float = 6.0) -> None:
+        """触发海空高度分层极光（水面深蓝 → 低空青绿 → 中空紫青 → 飞艇暖金）。"""
+        self._emit_led_scene(
+            {'effect': 'aurora_altitude', 'palette': palette, 'period_s': float(period_s)},
+            f"海空分层极光 ({palette})",
+        )
+
+    def led_domino_wave(self, palette: str = 'sunset', period_s: float = 4.0, step_s: float = 0.4) -> None:
+        """触发集群多米诺接力光波。"""
+        self._emit_led_scene(
+            {
+                'effect': 'domino',
+                'palette': palette,
+                'period_s': float(period_s),
+                'domino_step_s': float(step_s),
+            },
+            f"多米诺接力波 ({palette})",
+        )
+
+    def led_motion_coupled(self, palette: str = 'ocean') -> None:
+        """触发速度耦合光效（加速增亮与色温偏移）。"""
+        self._emit_led_scene(
+            {'effect': 'motion_coupled', 'palette': palette},
+            f"速度耦合光效 ({palette})",
+        )
+
+    def led_comet_flow(
+        self,
+        color: Tuple[int, int, int] = (0, 220, 255),
+        secondary_color: Tuple[int, int, int] = (20, 30, 120),
+        period_s: float = 2.0,
+    ) -> None:
+        """触发单机彗星流光（多像素载具逐段流动，单像素载具自动降级为脉冲呼吸）。"""
+        self._emit_led_scene(
+            {
+                'effect': 'comet',
+                'color': list(color),
+                'secondary_color': list(secondary_color),
+                'period_s': float(period_s),
+            },
+            "彗星流光 (comet)",
+        )
 
     def led_random_color(self) -> None:
         """触发随机颜色。"""
@@ -187,7 +280,7 @@ class USVCommandHandler(QObject):
         self.append_info("💡 发送指令: 关闭灯光")
 
     def _send_next_rainbow_color(self) -> None:
-        """发送下一个彩虹颜色。"""
+        """发送下一个彩虹颜色（保留向后兼容）。"""
         color = self._rainbow_colors[self._rainbow_index]
         cmd = f"color_select|{color[0]},{color[1]},{color[2]}"
         self.ros_signal.str_command.emit(cmd)
@@ -195,5 +288,6 @@ class USVCommandHandler(QObject):
 
     def _stop_rainbow_cycle(self) -> None:
         """内部停止彩虹循环。"""
+        self._rainbow_active = False
         if self._rainbow_timer.isActive():
             self._rainbow_timer.stop()

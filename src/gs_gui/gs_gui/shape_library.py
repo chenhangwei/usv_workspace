@@ -12,7 +12,7 @@
 
 import math
 from dataclasses import dataclass, field
-from typing import List, Tuple, Optional
+from typing import Any, Dict, List, Tuple, Optional
 
 
 @dataclass
@@ -25,7 +25,7 @@ class Waypoint:
 
 @dataclass
 class StepAssignment:
-    """一个 step 中所有 USV 的目标位置。"""
+    """一个 step 中所有 USV 的目标位置与演绎参数。"""
     positions: dict  # {usv_id: Waypoint}
     nav_mode: str = "async"
     velocity: float = 0.5
@@ -33,9 +33,12 @@ class StepAssignment:
     sync_timeout: float = 10.0
     yaw_mode: str = "auto"
     yaw_value: Optional[float] = None
-    maneuver_type: Optional[str] = None   # "rotate" / "spin"
+    maneuver_type: Optional[str] = None          # "rotate" / "spin" / "roll"
     maneuver_circles: Optional[float] = None
-    maneuver_direction: Optional[str] = None  # "clockwise" / "ccw"
+    maneuver_direction: Optional[str] = None     # "clockwise" / "ccw" / "positive" / "negative"
+    maneuver_trigger_progress: Optional[float] = None
+    # 按载具差异化的机动覆盖: {usv_id: {"type": ..., "circles": ..., "direction": ..., "trigger_progress": ...}}
+    per_usv_maneuvers: Dict[str, Dict[str, Any]] = field(default_factory=dict)
 
 
 # ────────────────────────── 基本图形生成 ──────────────────────────
@@ -208,6 +211,53 @@ def wave(start: Tuple[float, float], end: Tuple[float, float],
     return pts
 
 
+# ────────────────────── 3D 立体路径生成 ──────────────────────
+
+def helix_3d(center: Tuple[float, float], radius: float,
+             z_start: float = 2.0, z_end: float = 8.0,
+             num_turns: float = 2.0, num_points: int = 24) -> List[Waypoint]:
+    """生成 3D 螺旋上升/下降路径。"""
+    cx, cy = center
+    pts = []
+    for i in range(num_points):
+        frac = i / (num_points - 1) if num_points > 1 else 0.0
+        angle = 2.0 * math.pi * num_turns * frac
+        z = z_start + (z_end - z_start) * frac
+        pts.append(Waypoint(cx + radius * math.cos(angle),
+                            cy + radius * math.sin(angle), z))
+    return pts
+
+
+def dolphin_wave_3d(start: Tuple[float, float], end: Tuple[float, float],
+                    z_base: float = 6.0, z_amp: float = 2.0,
+                    num_waves: float = 2.0, num_points: int = 16) -> List[Waypoint]:
+    """生成仿生海豚 3D 跃水正弦起伏路径。"""
+    sx, sy = start
+    ex, ey = end
+    pts = []
+    for i in range(num_points):
+        frac = i / (num_points - 1) if num_points > 1 else 0.0
+        x = sx + (ex - sx) * frac
+        y = sy + (ey - sy) * frac
+        z = max(1.5, z_base + z_amp * math.sin(2.0 * math.pi * num_waves * frac))
+        pts.append(Waypoint(x, y, z))
+    return pts
+
+
+def vertical_orbit(center: Tuple[float, float], radius: float,
+                   z_base: float = 5.0, z_amp: float = 2.0,
+                   num_points: int = 16) -> List[Waypoint]:
+    """生成带高度起伏的倾斜立体环绕轨道。"""
+    cx, cy = center
+    pts = []
+    for i in range(num_points):
+        angle = 2.0 * math.pi * i / max(1, num_points)
+        z = max(1.2, z_base + z_amp * math.sin(angle))
+        pts.append(Waypoint(cx + radius * math.cos(angle),
+                            cy + radius * math.sin(angle), z))
+    return pts
+
+
 # ────────────────────── 队形点位生成 ──────────────────────
 
 def formation_circle(center: Tuple[float, float], radius: float,
@@ -280,6 +330,69 @@ def formation_grid(center: Tuple[float, float], spacing: float,
                 cx - total_x / 2 + spacing * c,
                 cy - total_y / 2 + spacing * r
             ))
+    return pts
+
+
+def formation_helix_3d(center: Tuple[float, float], radius: float,
+                       count: int, z_base: float = 2.0,
+                       z_step: float = 2.0) -> List[Waypoint]:
+    """3D 螺旋阶梯队形。"""
+    cx, cy = center
+    pts = []
+    for i in range(count):
+        angle = 2.0 * math.pi * i / max(1, count)
+        pts.append(Waypoint(
+            cx + radius * math.cos(angle),
+            cy + radius * math.sin(angle),
+            max(0.0, z_base + i * z_step),
+        ))
+    return pts
+
+
+def formation_crown_3d(center: Tuple[float, float], radius: float,
+                       count: int, z_base: float = 4.0,
+                       z_amp: float = 2.0) -> List[Waypoint]:
+    """立体皇冠 / 莲花绽放队形（高低交替顶点）。"""
+    cx, cy = center
+    pts = []
+    for i in range(count):
+        angle = 2.0 * math.pi * i / max(1, count)
+        r = radius if i % 2 == 0 else radius * 0.85
+        z = max(0.0, z_base + (z_amp if i % 2 == 0 else -z_amp * 0.5))
+        pts.append(Waypoint(cx + r * math.cos(angle), cy + r * math.sin(angle), z))
+    return pts
+
+
+def formation_mothership_escort(center: Tuple[float, float], radius: float,
+                                count: int, z_top: float = 15.0,
+                                z_step: float = 4.5) -> List[Waypoint]:
+    """母舰立体护航队形：索引0居高空中心，其余分层环绕护卫。"""
+    cx, cy = center
+    if count <= 0:
+        return []
+    pts = [Waypoint(cx, cy, z_top)]
+    escorts = count - 1
+    for i in range(escorts):
+        angle = 2.0 * math.pi * i / max(1, escorts)
+        layer = 1 if i % 2 == 0 else 2
+        r = radius * (1.0 if layer == 1 else 1.35)
+        z = max(0.0, z_top - layer * z_step)
+        pts.append(Waypoint(cx + r * math.cos(angle), cy + r * math.sin(angle), z))
+    return pts
+
+
+def formation_sky_water_mirror(center: Tuple[float, float], radius: float,
+                               count: int, z_high: float = 4.0,
+                               z_low: float = 0.0) -> List[Waypoint]:
+    """天地镜像队形：上下成对水平投影重合，形成海空倒影。"""
+    cx, cy = center
+    pts = []
+    pairs = max(1, (count + 1) // 2)
+    for i in range(count):
+        pair_idx = i // 2
+        angle = -math.pi / 2 + 2.0 * math.pi * pair_idx / pairs
+        z = z_high if i % 2 == 0 else z_low
+        pts.append(Waypoint(cx + radius * math.cos(angle), cy + radius * math.sin(angle), z))
     return pts
 
 
@@ -421,6 +534,21 @@ SHAPE_REGISTRY = {
         "label": "波浪",
         "params": {"start": (0, -12), "end": (0, 12), "amplitude": 3.0},
     },
+    "helix_3d": {
+        "func": helix_3d,
+        "label": "3D螺旋",
+        "params": {"center": (0, 0), "radius": 8.0, "z_start": 2.0, "z_end": 8.0, "num_turns": 2.0, "num_points": 24},
+    },
+    "dolphin_wave_3d": {
+        "func": dolphin_wave_3d,
+        "label": "海豚3D跃浪",
+        "params": {"start": (-15, 0), "end": (15, 0), "z_base": 6.0, "z_amp": 2.0, "num_waves": 2.0, "num_points": 16},
+    },
+    "vertical_orbit": {
+        "func": vertical_orbit,
+        "label": "立体倾斜环绕",
+        "params": {"center": (0, 0), "radius": 8.0, "z_base": 5.0, "z_amp": 2.0, "num_points": 16},
+    },
 }
 
 FORMATION_REGISTRY = {
@@ -429,4 +557,8 @@ FORMATION_REGISTRY = {
     "line": {"func": formation_line, "label": "一字排列"},
     "v_shape": {"func": formation_v, "label": "V字形队列"},
     "grid": {"func": formation_grid, "label": "网格排列"},
+    "helix_3d": {"func": formation_helix_3d, "label": "3D螺旋阶梯"},
+    "crown_3d": {"func": formation_crown_3d, "label": "立体皇冠"},
+    "mothership_escort": {"func": formation_mothership_escort, "label": "母舰立体护航"},
+    "sky_water_mirror": {"func": formation_sky_water_mirror, "label": "天地镜像"},
 }

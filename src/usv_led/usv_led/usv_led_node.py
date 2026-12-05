@@ -1,420 +1,319 @@
 """
-无人球LED控制节点
+无人载具 LED 光场控制节点
 
-该节点负责控制无人球的LED灯带，支持多种灯光效果。
-包括颜色切换、随机颜色变化、低电量呼吸灯等模式。
+支持：
+1. 不同载具不同灯带长度/分区数 (pixel_count + extend_times 参数化自适应)
+2. 四层优先级状态机 (SAFETY > MANEUVER > CUE > AMBIENT)
+3. 基于全局同步时钟与 3D 位姿的集群时空光场 (3D涟漪/空间扫光/高度极光/多米诺波)
+4. 运动耦合与特技联动 (速度映射 + 仿生海豚翻滚自动流光爆闪)
+5. 向后兼容旧版字符串指令、编排器简写与结构化 JSON 协议
 """
+
+import json
+import math
+import re
+import time
 
 import rclpy
 from rclpy.node import Node
-from std_msgs.msg import String, Bool
 from rclpy.qos import QoSProfile, QoSReliabilityPolicy
-import time
-import random
-import json
+from std_msgs.msg import Bool, String
 
-# 导入common_utils工具
-from common_utils import SerialResourceManager, ParamLoader, ParamValidator
+from common_interfaces.msg import UsvStatus
+from common_utils import ParamLoader, ParamValidator, SerialResourceManager
+from usv_led.led_effect_engine import (
+    LedEffectEngine,
+    VehicleMotionState,
+    parse_led_command,
+)
+
+
+def _extract_roll_from_quat(x: float, y: float, z: float, w: float) -> float:
+    """从四元数计算横滚角 roll (rad)。"""
+    sinr_cosp = 2.0 * (w * x + y * z)
+    cosr_cosp = 1.0 - 2.0 * (x * x + y * y)
+    return math.atan2(sinr_cosp, cosr_cosp)
+
+
+def _infer_agent_index(namespace: str) -> int:
+    """从命名空间 (如 /usv_03) 推断载具序号，默认 0。"""
+    match = re.search(r'(\d+)$', (namespace or '').strip('/'))
+    return int(match.group(1)) if match else 0
 
 
 class UsvLedNode(Node):
-    """
-    无人球LED控制节点类
-    
-    该节点实现LED灯带的控制功能，支持多种灯光效果模式。
-    通过订阅地面站命令和电池状态，自动调整LED显示效果。
-    """
+    """无人载具 LED 光场控制节点。"""
+
+    ROLL_TRIGGER_RAD = 0.70          # 翻滚联动触发阈值 (~40°)
+    ROLL_TRIGGER_COOLDOWN_S = 4.5    # 翻滚联动冷却时间 (s)
+    STATE_PUBLISH_MIN_INTERVAL_S = 0.15  # 高频动画状态回传最小间隔 (s)
 
     def __init__(self):
-        """初始化无人球LED控制节点"""
         super().__init__('usv_led_node')
 
-        # 初始化 QoS 策略
-        self.qos = QoSProfile(
+        self.qos_reliable = QoSProfile(
             depth=10,
-            reliability=QoSReliabilityPolicy.BEST_EFFORT
+            reliability=QoSReliabilityPolicy.RELIABLE,
         )
 
-        # 创建参数加载器
         param_loader = ParamLoader(self)
-        
-        # 加载串口参数
         port = param_loader.load_param(
             'port',
             '/dev/ttyUSB0',
             ParamValidator.non_empty_string,
-            'LED串口路径'
+            'LED串口路径',
         )
         baud = param_loader.load_param(
             'baudrate',
             115200,
             lambda x: x in [9600, 19200, 38400, 57600, 115200],
-            'LED波特率'
+            'LED波特率',
         )
         timeout = param_loader.load_param(
             'timeout',
             1.0,
             ParamValidator.positive,
-            '串口超时(秒)'
+            '串口超时(秒)',
         )
-        
-        # 创建串口资源管理器
+
         self.serial_manager = SerialResourceManager(self.get_logger())
-        
-        # 打开串口
         if not self.serial_manager.open(port, baud, timeout):
             self.get_logger().error('初始化LED串口失败，将以无硬件模式运行')
-        
-        # 声明并获取LED效果参数
-        self.declare_parameter('color_list', [255, 0, 0, 255, 127, 0, 255, 255, 0, 0, 255, 0, 0, 255, 255, 0, 0, 255, 139, 0, 255])
-        self.declare_parameter('timer_period_high', 0.03)  # 高频定时器周期
-        self.declare_parameter('timer_period_low', 0.5)    # 低频定时器周期
-        self.declare_parameter('transition_duration', 3.0)  # 渐变持续时间（秒）
-        self.declare_parameter('hold_duration', 10.0)       # 颜色停留时间（秒）
-        
-        self.declare_parameter('breath_step', 6)  # 呼吸灯步进值
-        self.declare_parameter('color_select_transition_duration', 3.0)  # 单个颜色命令的渐变时间        
-        
-        # 订阅地面站的 LED 控制命令
-        self.gs_led_sub = self.create_subscription(
-            String, 
-            'gs_led_command', 
-            self.gs_led_callback, 
-            self.qos
+
+        # 硬件灯带参数（按机型差异化配置）
+        self.declare_parameter('pixel_count', 1)
+        self.declare_parameter('extend_times', 60)
+        self.declare_parameter('agent_index', -1)
+        self.declare_parameter('enable_maneuver_fx', True)
+
+        # 经典参数保留以完全向后兼容
+        self.declare_parameter(
+            'color_list',
+            [255, 0, 0, 255, 127, 0, 255, 255, 0, 0, 255, 0, 0, 255, 255, 0, 0, 255, 139, 0, 255],
         )
-        
-        # 订阅专门的低电压模式话题（RELIABLE QoS 确保送达）
-        self.low_voltage_mode_sub = self.create_subscription(
-            Bool,
-            'low_voltage_mode',
-            self.low_voltage_mode_callback,
-            QoSProfile(depth=10, reliability=QoSReliabilityPolicy.RELIABLE)
-        )
+        self.declare_parameter('timer_period_high', 0.03)
+        self.declare_parameter('timer_period_low', 0.5)
+        self.declare_parameter('transition_duration', 3.0)
+        self.declare_parameter('hold_duration', 10.0)
+        self.declare_parameter('breath_step', 6)
+        self.declare_parameter('color_select_transition_duration', 3.0)
 
-        # 向地面站回传当前 LED 模式与颜色，便于传染逻辑实时同步
-        self.led_state_pub = self.create_publisher(
-            String,
-            'led_state',
-            QoSProfile(depth=10, reliability=QoSReliabilityPolicy.RELIABLE)
-        )
-        self._last_published_state = None
+        self.pixel_count = max(1, int(self.get_parameter('pixel_count').value))
+        self.extend_times = max(1, int(self.get_parameter('extend_times').value))
+        cfg_idx = int(self.get_parameter('agent_index').value)
+        self.agent_index = cfg_idx if cfg_idx >= 0 else _infer_agent_index(self.get_namespace())
+        self.enable_maneuver_fx = bool(self.get_parameter('enable_maneuver_fx').value)
 
-        # 创建定时器
-        self.timer_period = 1.0   # 当前定时器周期
-        self.timer = self.create_timer(self.timer_period, self.timer_callback)
-
-        self.is_low_battery_level = False  # 是否处于低电量状态
-
-        self.breath_index = 0
-        self.breath_values = self.generate_breath_values()
-        self.last_breath_time = time.time()
-
-        self.mode = None
-        
-        # 获取颜色列表参数并转换为二维数组
         color_list_param = self.get_parameter('color_list').get_parameter_value().integer_array_value
         self.color_list = []
         for i in range(0, len(color_list_param), 3):
             if i + 2 < len(color_list_param):
-                self.color_list.append([color_list_param[i], color_list_param[i+1], color_list_param[i+2]])
-        
-        self.color_index = 0
-        self.current_color = [255, 0, 0]
-        self.target_color = [255, 0, 0]
-        self.last_switch_time = time.time()
-        self.in_transition = False
-        self.transition_start_color = [255, 0, 0]
-        
-        # 获取定时器和过渡参数
-        self.transition_duration = self.get_parameter('transition_duration').get_parameter_value().double_value
-        self.default_transition_duration = self.transition_duration
-        self.hold_duration = self.get_parameter('hold_duration').get_parameter_value().double_value
-        self.timer_period_high = self.get_parameter('timer_period_high').get_parameter_value().double_value
-        self.timer_period_low = self.get_parameter('timer_period_low').get_parameter_value().double_value
-        self.color_select_transition_duration = self.get_parameter('color_select_transition_duration').get_parameter_value().double_value
-        self._color_select_transition_active = False
-        self._color_select_transition_start = None
-        self._color_select_start_color = self.current_color[:]
+                self.color_list.append((
+                    int(color_list_param[i]),
+                    int(color_list_param[i + 1]),
+                    int(color_list_param[i + 2]),
+                ))
 
-        self.last_sent_rgb = None  # 缓存上一次发送的RGB，避免重复写串口
+        self.transition_duration = float(self.get_parameter('transition_duration').value)
+        self.hold_duration = float(self.get_parameter('hold_duration').value)
+        self.timer_period_high = float(self.get_parameter('timer_period_high').value)
+        self.timer_period_low = float(self.get_parameter('timer_period_low').value)
+
+        # 核心时空光场引擎
+        self.engine = LedEffectEngine(
+            pixel_count=self.pixel_count,
+            default_transition_s=self.transition_duration,
+            default_hold_s=self.hold_duration,
+        )
+        self.motion_state = VehicleMotionState(agent_index=self.agent_index)
+        self._last_roll_fx_time = 0.0
+        self.is_low_battery_level = False
+
+        # 通信订阅与发布 (RELIABLE QoS 确保跨 Zenoh 不丢关键切灯指令)
+        self.gs_led_sub = self.create_subscription(
+            String,
+            'gs_led_command',
+            self.gs_led_callback,
+            self.qos_reliable,
+        )
+        self.low_voltage_mode_sub = self.create_subscription(
+            Bool,
+            'low_voltage_mode',
+            self.low_voltage_mode_callback,
+            self.qos_reliable,
+        )
+        self.usv_state_sub = self.create_subscription(
+            UsvStatus,
+            'usv_state',
+            self.usv_state_callback,
+            self.qos_reliable,
+        )
+        self.led_state_pub = self.create_publisher(
+            String,
+            'led_state',
+            self.qos_reliable,
+        )
+
+        self._last_sent_frame = None
+        self._last_published_state = None
+        self._last_publish_time = 0.0
         self.current_timer_period = self.timer_period_low
-        
-        # 重新创建定时器
-        self.timer.cancel()
         self.timer = self.create_timer(self.current_timer_period, self.timer_callback)
 
-        # 将初始状态通知地面站
-        self._publish_led_state(self.current_color)
+        self._publish_led_state((0, 0, 0), 'led_off', force=True)
+        self.get_logger().info(
+            f'USV LED 光场节点启动完成: pixel_count={self.pixel_count}, '
+            f'extend_times={self.extend_times}, agent_index={self.agent_index}, '
+            f'maneuver_fx={self.enable_maneuver_fx}'
+        )
 
-        self.get_logger().info('USV LED 节点启动完成')
-        self.get_logger().info(f'支持的颜色数量: {len(self.color_list)}')
-        self.get_logger().info(f'高频定时器周期: {self.timer_period_high}s')
-        self.get_logger().info(f'低频定时器周期: {self.timer_period_low}s')
-
-    def build_command(self, rgb_data, extend_times=60):
+    def build_command(self, rgb_data, extend_times=None):
         """
-        构建灯带控制串口指令，严格按照：
+        构建灯带控制串口指令：
         DD 55 EE 00 00 00 01 00 99 01 00 00 [数据长度2字节大端] [扩展次数2字节大端] [RBG数据] AA BB
-        
-        Args:
-            rgb_data: list 或 bytes，RBG数据（如 [R, B, G] 或 [R1, B1, G1, ...]）
-            extend_times: int，扩展次数（2字节，大端）
-            
-        Returns:
-            bytes: 构建好的串口指令
         """
         try:
-            header = bytes.fromhex('DD55EE')  # 帧头
-            group_addr = bytes.fromhex('0000')  # 组地址（全0表示单个设备）
-            device_addr = bytes.fromhex('0001')  # 设备地址（全1表示广播）
-            port = bytes.fromhex('00')  # 端口号（0x00表示默认端口）
-            func = bytes.fromhex('99')  # 功能码（0x99表示LED控制）
-            led_type = bytes.fromhex('01')  # LED类型（0x01表示普通LED）
-            reserved = bytes.fromhex('0000')  # 保留字节（2字节，填充为0）
-            
-            # 数据长度（2字节，大端）
-            data_len = len(rgb_data).to_bytes(2, 'big')
-            # 扩展次数（2字节，大端）
-            extend_bytes = extend_times.to_bytes(2, 'big')
-            
-            # 直接使用RBG顺序
+            ext = self.extend_times if extend_times is None else max(1, int(extend_times))
+            header = bytes.fromhex('DD55EE')
+            group_addr = bytes.fromhex('0000')
+            device_addr = bytes.fromhex('0001')
+            port = bytes.fromhex('00')
+            func = bytes.fromhex('99')
+            led_type = bytes.fromhex('01')
+            reserved = bytes.fromhex('0000')
+
+            # 转换为硬件要求的 RBG 顺序（支持多段像素）
             rbg_data = []
-            # 支持多组颜色
             for i in range(0, len(rgb_data), 3):
-                if i + 2 < len(rgb_data):  # 确保有足够的数据
-                    r = rgb_data[i]
-                    g = rgb_data[i+1]
-                    b = rgb_data[i+2]
+                if i + 2 < len(rgb_data):
+                    r = max(0, min(255, int(rgb_data[i])))
+                    g = max(0, min(255, int(rgb_data[i + 1])))
+                    b = max(0, min(255, int(rgb_data[i + 2])))
                     rbg_data.extend([r, b, g])
-                    
-            rgb_bytes = bytes(rbg_data)
+
+            data_len = len(rbg_data).to_bytes(2, 'big')
+            extend_bytes = ext.to_bytes(2, 'big')
             tail = bytes.fromhex('AABB')
-            command = (header + group_addr + device_addr + port + func + led_type + reserved +
-                       data_len + extend_bytes + rgb_bytes + tail)
-            return command
+            return (
+                header + group_addr + device_addr + port + func + led_type + reserved
+                + data_len + extend_bytes + bytes(rbg_data) + tail
+            )
         except Exception as e:
             self.get_logger().error(f'构建串口指令时发生错误: {e}')
             return bytes()
 
-    def _publish_led_state(self, color=None):
-        """向地面站发布当前 LED 模式与颜色。"""
+    def _publish_led_state(self, color, mode_label: str, force: bool = False):
+        """向地面站发布当前 LED 代表色与模式（带高频限频）。"""
         try:
-            if color is None:
-                color = self.current_color[:]
-
-            if not isinstance(color, (list, tuple)) or len(color) < 3:
-                return
-
-            sanitized_color = [max(0, min(255, int(c))) for c in color[:3]]
-            mode = self.mode or ''
-            state_key = (mode, tuple(sanitized_color))
-            if state_key == self._last_published_state:
-                return
+            now = time.time()
+            sanitized = [max(0, min(255, int(c))) for c in color[:3]]
+            state_key = (mode_label, tuple(sanitized))
+            if not force:
+                if state_key == self._last_published_state:
+                    return
+                if (
+                    self._last_published_state is not None
+                    and self._last_published_state[0] == mode_label
+                    and (now - self._last_publish_time) < self.STATE_PUBLISH_MIN_INTERVAL_S
+                ):
+                    return
 
             msg = String()
             msg.data = json.dumps({
-                'mode': mode,
-                'color': sanitized_color
+                'mode': mode_label,
+                'color': sanitized,
+                'pixel_count': self.pixel_count,
             })
             self.led_state_pub.publish(msg)
             self._last_published_state = state_key
+            self._last_publish_time = now
         except Exception as exc:
             self.get_logger().warn(f'发布LED状态失败: {exc}')
 
-    def gs_led_callback(self, msg):
-        """
-        地面站LED命令回调函数
-        
-        Args:
-            msg (String): 包含LED控制命令的消息
-        """
+    def usv_state_callback(self, msg: UsvStatus):
+        """订阅本机状态，驱动 3D 时空光场与翻滚机动联动。"""
         try:
-            if not isinstance(msg, String):
-                self.get_logger().warn('收到无效的LED命令类型')
+            pos = msg.pose.position
+            vel = msg.twist.linear
+            quat = msg.pose.orientation
+            roll = _extract_roll_from_quat(quat.x, quat.y, quat.z, quat.w)
+
+            self.motion_state.x = float(pos.x)
+            self.motion_state.y = float(pos.y)
+            self.motion_state.z = float(pos.z)
+            self.motion_state.speed = math.sqrt(vel.x ** 2 + vel.y ** 2 + vel.z ** 2)
+            self.motion_state.roll = roll
+            self.motion_state.yaw = float(msg.yaw)
+
+            if self.enable_maneuver_fx and abs(roll) >= self.ROLL_TRIGGER_RAD:
+                now = time.time()
+                if (now - self._last_roll_fx_time) >= self.ROLL_TRIGGER_COOLDOWN_S:
+                    self._last_roll_fx_time = now
+                    self.engine.trigger_maneuver_fx('roll', now, duration_s=3.5)
+                    self.set_timer_period(self.timer_period_high)
+                    self.get_logger().info('触发翻滚机动联动灯效 (comet burst)')
+        except Exception as exc:
+            self.get_logger().debug(f'更新运动状态用于LED光场失败: {exc}')
+
+    def gs_led_callback(self, msg: String):
+        """处理地面站下发的 LED 指令（JSON / 旧管道 / 编排简写）。"""
+        try:
+            if not isinstance(msg, String) or not msg.data:
                 return
-                
-            # 低电压优先，禁止切换其他模式
-            if self.is_low_battery_level:
-                self.get_logger().info('低电压状态下，忽略LED模式切换指令')
+
+            now = time.time()
+            raw = msg.data.strip()
+
+            # 显式退出传染层（例如地面站通知离开传染范围）
+            if raw.lower() == 'clear_infect':
+                self.engine.clear_source_tag('infection')
                 return
-                
-            allowed_modes = [
-                'color_switching',
-                'random_color_change',
-                'led_off',
-                'color_infect',
-            ]
-            
-            if msg.data.startswith('color_select'):
-                # color_select|r,g,b
-                parts = msg.data.split('|')
-                if len(parts) == 2:
-                    try:
-                        rgb = [max(0, min(255, int(x.strip()))) for x in parts[1].split(',')]
-                    except (ValueError, TypeError):
-                        self.get_logger().warn(f'解析 color_select 命令失败: {msg.data}')
-                        return
-                    if len(rgb) != 3:
-                        self.get_logger().warn(f'color_select 命令参数数量错误: {msg.data}')
-                        return
-                    self._exit_infect_mode_restore()
-                    self.mode = 'color_select'
-                    self.target_color = rgb
-                    self._color_select_start_color = self.current_color[:]
-                    self._color_select_transition_start = time.time()
-                    self._color_select_transition_active = (self._color_select_start_color != self.target_color)
-                    if not self._color_select_transition_active:
-                        self.current_color = rgb[:]
-                    self.set_timer_period(self.timer_period_high if self._color_select_transition_active else self.timer_period_low)
-                    self.last_switch_time = time.time()
-                    self.last_sent_rgb = None
-                    self._publish_led_state(self.current_color[:])
-            elif msg.data.startswith('color_infect'):
-                # color_infect|r,g,b
-                parts = msg.data.split('|')
-                if len(parts) == 2:
-                    rgb = [int(x) for x in parts[1].split(',')]
-                    # 记录原有模式和颜色，便于恢复
-                    if not hasattr(self, '_infect_backup'):
-                        self._infect_backup = {
-                            'mode': self.mode,
-                            'current_color': self.current_color[:],
-                            'target_color': self.target_color[:],
-                            'in_transition': self.in_transition,
-                            'transition_duration': self.transition_duration,
-                            '_color_select_transition_active': self._color_select_transition_active,
-                            '_color_select_start_color': self._color_select_start_color[:],
-                            '_color_select_transition_start': self._color_select_transition_start
-                        }
-                    self.mode = 'color_infect'
-                    self.target_color = rgb
-                    self.in_transition = True
-                    self.transition_start_color = self.current_color[:]
-                    # 传染模式与手动切换保持一致的渐变时长
-                    self.transition_duration = self.default_transition_duration
-                    self.last_switch_time = time.time()
-                    self._color_select_transition_active = False
-                    self._publish_led_state(rgb)
-            elif msg.data in allowed_modes:
-                # 其它允许模式
-                if msg.data == 'led_off':
-                    self._color_select_transition_active = False
-                # 若之前处于传染，恢复备份
-                if hasattr(self, '_infect_backup'):
-                    self.mode = self._infect_backup['mode']
-                    self.current_color = self._infect_backup['current_color'][:]
-                    self.target_color = self._infect_backup['target_color'][:]
-                    self.in_transition = self._infect_backup['in_transition']
-                    self.transition_duration = self._infect_backup.get('transition_duration', self.default_transition_duration)
-                    self._color_select_transition_active = self._infect_backup.get('_color_select_transition_active', False)
-                    self._color_select_start_color = self._infect_backup.get('_color_select_start_color', self.current_color[:])
-                    self._color_select_transition_start = self._infect_backup.get('_color_select_transition_start', None)
-                    del self._infect_backup
-                else:
-                    self.mode = msg.data
-                    self.last_switch_time = time.time()
-                    self.color_index = 0
-                    if self.color_list:
-                        self.current_color = self.color_list[0][:]
-                        self.target_color = self.color_list[0][:]
-                    self.in_transition = False
-                    self.transition_duration = self.default_transition_duration
-                    self._color_select_transition_active = False
-                    self._color_select_start_color = self.current_color[:]
-                    self._color_select_transition_start = None
-                self._publish_led_state(self.current_color[:])
-            else:
-                # 其它无关消息内容，忽略，不影响LED
-                self.get_logger().info(f'忽略无关LED指令: {msg.data}')
+
+            spec = parse_led_command(
+                raw,
+                now=now,
+                default_transition_s=self.transition_duration,
+                default_hold_s=self.hold_duration,
+                default_color_list=self.color_list or None,
+            )
+            if spec is None:
+                self.get_logger().info(f'忽略无关LED指令: {raw}')
                 return
+
+            # 即使处于低电压，也写入对应下层优先级，退出低电压后可无缝恢复
+            self.engine.set_effect(spec, now)
+            self._last_sent_frame = None
+            target_period = (
+                self.timer_period_high
+                if self.engine.is_high_frequency_needed(now)
+                else self.timer_period_low
+            )
+            self.set_timer_period(target_period)
         except Exception as e:
             self.get_logger().error(f'处理LED命令时发生错误: {e}')
 
-    def _exit_infect_mode_restore(self):
-        """退出传染模式时恢复之前的状态"""
-        if hasattr(self, '_infect_backup'):
-            self.mode = self._infect_backup['mode']
-            self.current_color = self._infect_backup['current_color'][:]
-            self.target_color = self._infect_backup['target_color'][:]
-            self.in_transition = self._infect_backup['in_transition']
-            self.transition_duration = self._infect_backup.get('transition_duration', self.default_transition_duration)
-            self._color_select_transition_active = self._infect_backup.get('_color_select_transition_active', False)
-            self._color_select_start_color = self._infect_backup.get('_color_select_start_color', self.current_color[:])
-            self._color_select_transition_start = self._infect_backup.get('_color_select_transition_start', None)
-            del self._infect_backup
-        self._publish_led_state(self.current_color[:])
-
-    def low_voltage_mode_callback(self, msg):
-        """
-        低电压模式专用回调函数 - 立即响应低电量状态
-        
-        此回调优先级高于 usv_status_callback，确保快速响应
-        
-        Args:
-            msg (Bool): 低电压模式标志（True=进入低电量，False=退出低电量）
-        """
+    def low_voltage_mode_callback(self, msg: Bool):
+        """低电压模式专用回调 — 最高安全优先级，退出后自动恢复原演出光效。"""
         try:
             if not isinstance(msg, Bool):
-                self.get_logger().warn('收到无效的低电压模式消息类型')
                 return
-            
+            now = time.time()
             if msg.data and not self.is_low_battery_level:
-                # 进入低电量模式 - 备份当前完整状态
-                self._low_battery_backup = {
-                    'mode': self.mode,
-                    'current_color': self.current_color[:],
-                    'target_color': self.target_color[:],
-                    'color_index': self.color_index,
-                    'in_transition': self.in_transition,
-                    '_color_select_transition_active': self._color_select_transition_active,
-                }
-                self.mode = 'low_battery_breath'
                 self.is_low_battery_level = True
-                self._color_select_transition_active = False
-                self.get_logger().error('[!][!][!] 低电压模式触发 - 已备份当前LED状态')
-                
+                self.engine.set_low_battery(True, now)
+                self.set_timer_period(self.timer_period_high)
+                self.get_logger().error('[!][!][!] 低电压模式触发 - 安全呼吸灯接管')
             elif not msg.data and self.is_low_battery_level:
-                # 退出低电量模式 - 恢复之前的状态
-                if hasattr(self, '_low_battery_backup'):
-                    self.mode = self._low_battery_backup['mode']
-                    self.current_color = self._low_battery_backup['current_color'][:]
-                    self.target_color = self._low_battery_backup['target_color'][:]
-                    self.color_index = self._low_battery_backup['color_index']
-                    self.in_transition = self._low_battery_backup['in_transition']
-                    self._color_select_transition_active = self._low_battery_backup['_color_select_transition_active']
-                    del self._low_battery_backup
-                    self.get_logger().info('[OK] 退出低电压模式 - 已恢复之前LED状态')
-                else:
-                    # 如果没有备份（不应该发生），使用默认模式
-                    self.mode = 'color_switching'
-                    self.get_logger().info('[OK] 退出低电压模式 - 使用默认模式（无备份）')
                 self.is_low_battery_level = False
-                
+                self.engine.set_low_battery(False, now)
+                self._last_sent_frame = None
+                self.get_logger().info('[OK] 退出低电压模式 - 自动恢复下层LED光效')
         except Exception as e:
             self.get_logger().error(f'处理低电压模式回调时发生错误: {e}')
 
-    def generate_breath_values(self):
-        """
-        生成呼吸灯亮度序列
-        
-        Returns:
-            list: 包含呼吸灯亮度值的列表
-        """
-        # 生成红色呼吸亮度序列（0~255~0，步进可调）
-        breath_step = self.get_parameter('breath_step').get_parameter_value().integer_value
-        up = list(range(0, 256, breath_step))
-        down = list(range(255, -1, -breath_step))
-        return up + down[1:]  # 去掉重复的255
-
-    def set_timer_period(self, period):
-        """
-        动态调整定时器周期
-        
-        Args:
-            period (float): 新的定时器周期
-        """
+    def set_timer_period(self, period: float):
+        """动态调整定时器周期。"""
         try:
-            # 动态调整定时器周期，避免频繁重建定时器
             if abs(period - self.current_timer_period) > 1e-3:
                 self.timer.cancel()
                 self.timer = self.create_timer(period, self.timer_callback)
@@ -423,144 +322,34 @@ class UsvLedNode(Node):
             self.get_logger().error(f'调整定时器周期时发生错误: {e}')
 
     def timer_callback(self):
-        """定时器回调函数，处理LED控制逻辑"""
+        """主渲染循环：渲染当前像素帧 -> 写入串口 -> 限频回传地面站。"""
         try:
             now = time.time()
-            rgb_to_send = None
-            
-            if self.mode == 'color_infect':
-                self.set_timer_period(self.timer_period_high)
-                # 渐变到 target_color
-                t = min(1.0, (now - self.last_switch_time) / self.transition_duration)
-                self.current_color = [
-                    int(self.transition_start_color[i] + (self.target_color[i] - self.transition_start_color[i]) * t)
-                    for i in range(3)
-                ]
-                if t >= 1.0:
-                    self.in_transition = False
-                    self.last_switch_time = now  # 渐变结束后更新时间，保证停留
-                rgb_to_send = self.current_color
-                
-            # 低电压呼吸灯，强制高频
-            elif self.mode == 'low_battery_breath':
-                self.set_timer_period(self.timer_period_high)
-                
-                # 呼吸灯效果
-                base_interval = 0.1
-                
-                if now - self.last_breath_time >= base_interval:
-                    r = self.breath_values[self.breath_index % len(self.breath_values)]
-                    g = 0
-                    b = 0
-                    rgb_to_send = [r, g, b]
-                    self.breath_index = (self.breath_index + 1) % len(self.breath_values)
-                    self.last_breath_time = now
-                    
-            elif self.mode == 'color_switching':
-                self.set_timer_period(self.timer_period_high)
-                if not self.in_transition:
-                    # 渐变结束后等待 hold_duration 再切换
-                    if now - self.last_switch_time >= self.hold_duration:
-                        self.in_transition = True
-                        self.transition_start_color = self.current_color[:]
-                        self.color_index = (self.color_index + 1) % len(self.color_list)
-                        self.target_color = self.color_list[self.color_index]
-                        self.last_switch_time = now
-                else:
-                    t = min(1.0, (now - self.last_switch_time) / self.transition_duration)
-                    self.current_color = [
-                        int(self.transition_start_color[i] + (self.target_color[i] - self.transition_start_color[i]) * t)
-                        for i in range(3)
-                    ]
-                    if t >= 1.0:
-                        self.in_transition = False
-                        self.last_switch_time = now  # 渐变结束后更新时间
-                rgb_to_send = self.current_color
-                
-            elif self.mode == 'random_color_change':
-                self.set_timer_period(self.timer_period_high)
-                if not self.in_transition:
-                    # 渐变结束后等待 hold_duration 再切换
-                    if now - self.last_switch_time >= self.hold_duration:
-                        self.in_transition = True
-                        self.transition_start_color = self.current_color[:]
-                        self.target_color = [random.randint(0, 255) for _ in range(3)]
-                        self.last_switch_time = now
-                else:
-                    t = min(1.0, (now - self.last_switch_time) / self.transition_duration)
-                    self.current_color = [
-                        int(self.transition_start_color[i] + (self.target_color[i] - self.transition_start_color[i]) * t)
-                        for i in range(3)
-                    ]
-                    if t >= 1.0:
-                        self.in_transition = False
-                        self.last_switch_time = now  # 渐变结束后更新时间
-                rgb_to_send = self.current_color
-                
-            elif self.mode == 'color_select':
-                if self._color_select_transition_active and self._color_select_transition_start is not None:
-                    self.set_timer_period(self.timer_period_high)
-                    duration = max(0.1, self.color_select_transition_duration)
-                    t = min(1.0, (now - self._color_select_transition_start) / duration)
-                    self.current_color = [
-                        int(self._color_select_start_color[i] + (self.target_color[i] - self._color_select_start_color[i]) * t)
-                        for i in range(3)
-                    ]
-                    if t >= 1.0:
-                        self._color_select_transition_active = False
-                        self.current_color = self.target_color[:]
-                else:
-                    self.set_timer_period(self.timer_period_low)
-                    self.current_color = self.target_color[:]
-                rgb_to_send = self.current_color
-                
-            elif self.mode == 'led_off':
-                self.set_timer_period(self.timer_period_low)
-                rgb_to_send = [0, 0, 0]
-                
-            else:
-                self.set_timer_period(self.timer_period_low)
-                rgb_to_send = [0, 0, 0]
-                
-            # 只有RGB变化时才写串口
-            if rgb_to_send is not None and (self.last_sent_rgb != rgb_to_send):
-                # 转换为RGB顺序
-                rbg_to_send = []
-                for i in range(0, len(rgb_to_send), 3):
-                    if i + 2 < len(rgb_to_send):  # 确保有足够的数据
-                        r = rgb_to_send[i]
-                        g = rgb_to_send[i+1]
-                        b = rgb_to_send[i+2]
-                        rbg_to_send.extend([r, g, b])
-                        
-                command = self.build_command(rbg_to_send, 60)
+            pixels, summary_rgb, mode_label = self.engine.render(now, self.motion_state)
+
+            need_high = self.engine.is_high_frequency_needed(now)
+            self.set_timer_period(self.timer_period_high if need_high else self.timer_period_low)
+
+            flat_rgb = []
+            for r, g, b in pixels:
+                flat_rgb.extend([r, g, b])
+
+            frame_key = tuple(flat_rgb)
+            if frame_key != self._last_sent_frame:
+                command = self.build_command(flat_rgb, self.extend_times)
                 if command and self.serial_manager.is_open:
                     self.serial_manager.write(command)
-                    self.last_sent_rgb = rgb_to_send[:]  # 及时缓存，防止重复发送
-                    # self.get_logger().info(f'发送LED命令：{command.hex()}')
-                elif not self.serial_manager.is_open:
-                    self.get_logger().warn('串口未打开，无法发送LED命令')
-
-                self._publish_led_state(rgb_to_send)
-                    
+                self._last_sent_frame = frame_key
+                self._publish_led_state(summary_rgb, mode_label)
         except Exception as e:
             self.get_logger().error(f'定时器回调处理时发生错误: {e}')
 
     def destroy_node(self):
-        """节点销毁时关闭串口"""
         self.serial_manager.close()
         super().destroy_node()
 
 
 def main(args=None):
-    """
-    主函数
-    
-    初始化ROS 2节点并开始处理消息。
-    
-    Args:
-        args: 命令行参数
-    """
     rclpy.init(args=args)
     node = None
     try:

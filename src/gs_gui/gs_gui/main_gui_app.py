@@ -25,7 +25,7 @@ from logging.handlers import RotatingFileHandler
 
 import rclpy
 from rclpy.parameter import Parameter
-from PyQt5.QtCore import QProcess, QTimer, Qt, QSettings, QPropertyAnimation, QEasingCurve, pyqtSignal
+from PyQt5.QtCore import QEvent, QProcess, QTimer, Qt, QSettings, QPropertyAnimation, QEasingCurve, pyqtSignal
 from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QAbstractItemView, QMessageBox, QAction, QDialog, QMenu,
     QTabWidget, QWidget, QVBoxLayout, QHBoxLayout, QTableWidget, QTableWidgetItem, 
@@ -36,6 +36,7 @@ from PyQt5.QtGui import QFont, QColor, QLinearGradient, QGradient, QPalette, QBr
 from PyQt5.QtWidgets import QGraphicsOpacityEffect, QGraphicsDropShadowEffect
 from gs_gui.ros_signal import ROSSignal
 from gs_gui.ground_station_node import GroundStationNode
+from gs_gui.i18n import SUPPORTED_LANGUAGES, apply_widget_tree_language, set_language, t, tr
 from gs_gui.ui import Ui_MainWindow
 
 # 导入新创建的模块
@@ -185,7 +186,7 @@ class ElasticPanelWindow(QDialog):
             self._saved_float_geometry = self.saveGeometry()
             self.hide()
             self._is_docked = True
-            self.btn_dock_toggle.setText("🗗 独立弹出")
+            self.btn_dock_toggle.setText("❐ 独立弹出")
             if self.dock_index >= 0:
                 self.dock_splitter.insertWidget(self.dock_index, self.container)
             else:
@@ -282,13 +283,18 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.ui = Ui_MainWindow()
         self.ui.setupUi(self)
-        self.setWindowTitle("Ground Station 3D — 异构集群三维态势与控制中心")
+        self.setWindowTitle("地面站")
         
-        # 恢复窗口大小和位置
+        # 恢复窗口大小和位置（Wayland/WSLg 下清除残留的 Maximized 标志，防止 Weston xdg_surface error 4）
         self.settings = QSettings("USV_Team", "GroundStation")
+        saved_lang = str(self.settings.value("language", "zh") or "zh").lower()
+        self.current_lang = set_language(saved_lang)
         geometry = self.settings.value("geometry")
         if geometry:
             self.restoreGeometry(geometry)
+            if os.environ.get("WAYLAND_DISPLAY") or "wayland" in (QApplication.platformName() or "").lower():
+                if self.windowState() & (Qt.WindowMaximized | Qt.WindowFullScreen):
+                    self.setWindowState(Qt.WindowNoState)
         else:
             self.resize(1380, 840)
             self.setGeometry(80, 60, 1380, 840)
@@ -716,7 +722,6 @@ class MainWindow(QMainWindow):
         
         # ============== 菜单操作 ==============
         self.ui.actionopen.triggered.connect(self.task_manager.read_data_from_file)
-        self.ui.actionrviz2.triggered.connect(self.ui_utils.start_rviz)
         # 空闲时预热任务文件对话框，避免首次打开时卡顿/闪烁
         QTimer.singleShot(1500, self.task_manager._ensure_task_file_dialog)
         
@@ -734,15 +739,12 @@ class MainWindow(QMainWindow):
         self.ui.departed_tableView.clicked.connect(
             lambda index: self._handle_table_clicked(index, is_cluster=False)
         )
-        if hasattr(self.ui, 'action3D'):
-            self.ui.action3D.triggered.connect(self.show_usv_plot_window)
         self.action_launch_usv_fleet.triggered.connect(self.launch_usv_fleet)
         self.action_set_area_offset.triggered.connect(self.set_area_offset_command)
         # self.action_set_uwb_offset.triggered.connect(self.open_uwb_offset_dialog)  # 已弃用
         self.action_led_infection_mode.triggered.connect(self.toggle_led_infection_mode)
         self.action_set_home.triggered.connect(self.open_set_home_dialog)
         self.action_geofence_settings.triggered.connect(self.open_geofence_dialog)
-        self.action_param_config.triggered.connect(self.open_param_config_window)
         # removed geofence toggle and nav arrival threshold menu items
 
         # ============== 编队控制菜单 ==============
@@ -760,7 +762,8 @@ class MainWindow(QMainWindow):
     def _init_custom_menu(self):
         """在菜单栏中增加弹性面板视图菜单、坐标偏移设置入口、LED传染模式开关和工具菜单"""
         # 视图与弹性面板菜单
-        view_menu = self.ui.menubar.addMenu("弹性视图(&V)")
+        self.menu_view = self.ui.menubar.addMenu("弹性视图(&V)")
+        view_menu = self.menu_view
         self.action_toggle_fleet_panel = QAction("☷ 集群与离群控制列表 (弹性窗口)", self)
         self.action_toggle_fleet_panel.setCheckable(True)
         self.action_toggle_fleet_panel.setShortcut("F2")
@@ -786,20 +789,37 @@ class MainWindow(QMainWindow):
         view_menu.addAction(self.action_toggle_inspector_panel)
 
         view_menu.addSeparator()
-        self.action_hide_all_elastic = QAction("🗕 一键收起所有弹性面板 (沉浸3D视图)", self)
+        self.action_toggle_ui_chrome = QAction("☰ 显示/隐藏菜单与控制按钮栏 (沉浸模式)", self)
+        self.action_toggle_ui_chrome.setCheckable(True)
+        self.action_toggle_ui_chrome.setChecked(False)
+        self.action_toggle_ui_chrome.setShortcut("F1")
+        self.action_toggle_ui_chrome.triggered.connect(self.set_ui_chrome_visible)
+        view_menu.addAction(self.action_toggle_ui_chrome)
+
+        self.action_toggle_fullscreen = QAction("⛶ 切换全屏幕模式", self)
+        self.action_toggle_fullscreen.setCheckable(True)
+        self.action_toggle_fullscreen.setChecked(False)
+        self.action_toggle_fullscreen.setShortcut("F11")
+        self.action_toggle_fullscreen.triggered.connect(self.toggle_fullscreen)
+        view_menu.addAction(self.action_toggle_fullscreen)
+
+        view_menu.addSeparator()
+        self.action_hide_all_elastic = QAction("▾ 一键收起所有弹性面板 (沉浸3D视图)", self)
         self.action_hide_all_elastic.setShortcut("Esc")
         self.action_hide_all_elastic.triggered.connect(self.hide_all_elastic_panels)
         view_menu.addAction(self.action_hide_all_elastic)
 
         # USV控制菜单
-        usv_menu = self.ui.menubar.addMenu("USV控制(&U)")
+        self.menu_usv = self.ui.menubar.addMenu("USV控制(&U)")
+        usv_menu = self.menu_usv
         self.action_launch_usv_fleet = QAction("🚀 启动 USV 集群", self)
         self.action_launch_usv_fleet.setShortcut("Ctrl+L")
         self.action_launch_usv_fleet.setToolTip("通过分布式 launch 启动所有 USV 节点")
         usv_menu.addAction(self.action_launch_usv_fleet)
         
         # 坐标系设置菜单
-        coord_menu = self.ui.menubar.addMenu("坐标系设置")
+        self.menu_coord = self.ui.menubar.addMenu("坐标系设置")
+        coord_menu = self.menu_coord
         self.action_set_area_offset = QAction("设置任务坐标系偏移量", self)
         coord_menu.addAction(self.action_set_area_offset)
         
@@ -810,14 +830,16 @@ class MainWindow(QMainWindow):
         # coord_menu.addAction(self.action_set_uwb_offset)
         
         # LED设置菜单
-        led_menu = self.ui.menubar.addMenu("LED设置")
+        self.menu_led = self.ui.menubar.addMenu("LED设置")
+        led_menu = self.menu_led
         self.action_led_infection_mode = QAction("LED传染模式", self)
         self.action_led_infection_mode.setCheckable(True)
         self.action_led_infection_mode.setChecked(False)  # 默认关闭
         led_menu.addAction(self.action_led_infection_mode)
         
         # 编队控制菜单
-        formation_menu = self.ui.menubar.addMenu("编队控制(&F)")
+        self.menu_formation = self.ui.menubar.addMenu("编队控制(&F)")
+        formation_menu = self.menu_formation
         self.action_start_formation = QAction("🔱 启动编队模式...", self)
         self.action_start_formation.setShortcut("Ctrl+F")
         self.action_start_formation.setToolTip("配置并启动 Leader-Follower 编队模式")
@@ -852,7 +874,8 @@ class MainWindow(QMainWindow):
         formation_menu.addAction(self.action_adjust_spacing)
         
         # 工具菜单
-        tools_menu = self.ui.menubar.addMenu("工具(&T)")
+        self.menu_tools = self.ui.menubar.addMenu("工具(&T)")
+        tools_menu = self.menu_tools
         
         # Home Position 设置
         self.action_set_home = QAction("🏠 设置 Home Position", self)
@@ -864,15 +887,6 @@ class MainWindow(QMainWindow):
         self.action_geofence_settings = QAction("🚧 电子围栏设置...", self)
         self.action_geofence_settings.setToolTip("设置矩形活动区域，越界自动HOLD")
         tools_menu.addAction(self.action_geofence_settings)
-        
-        # 分隔线
-        tools_menu.addSeparator()
-        
-        # 飞控参数配置
-        self.action_param_config = QAction("[+] 飞控参数配置...", self)
-        self.action_param_config.setShortcut("Ctrl+P")
-        self.action_param_config.setToolTip("通过串口直连配置飞控参数")
-        tools_menu.addAction(self.action_param_config)
 
         tools_menu.addSeparator()
 
@@ -884,10 +898,12 @@ class MainWindow(QMainWindow):
         tools_menu.addAction(self.action_generate_nav_report)
 
         # 设置菜单
-        settings_menu = self.ui.menubar.addMenu("设置(&S)")
+        self.menu_settings = self.ui.menubar.addMenu("设置(&S)")
+        settings_menu = self.menu_settings
         
         # 主题子菜单
-        theme_menu = settings_menu.addMenu("主题(&T)")
+        self.menu_theme = settings_menu.addMenu("主题(&T)")
+        theme_menu = self.menu_theme
         
         # Dark Mode
         self.action_theme_dark = QAction("🌙 Dark Mode", self)
@@ -909,7 +925,28 @@ class MainWindow(QMainWindow):
         self.theme_action_group.addAction(self.action_theme_light)
 
         # 帮助菜单
-        help_menu = self.ui.menubar.addMenu("帮助(&H)")
+        self.menu_help = self.ui.menubar.addMenu("帮助(&H)")
+        help_menu = self.menu_help
+
+        # 语言选择子菜单 (中/英文切换)
+        self.menu_language = help_menu.addMenu("🌐 语言选择 (Language)")
+        self.action_lang_zh = QAction("🇨🇳 中文 (简体)", self)
+        self.action_lang_zh.setCheckable(True)
+        self.action_lang_zh.triggered.connect(lambda: self.switch_language("zh"))
+        self.menu_language.addAction(self.action_lang_zh)
+
+        self.action_lang_en = QAction("🇺🇸 English", self)
+        self.action_lang_en.setCheckable(True)
+        self.action_lang_en.triggered.connect(lambda: self.switch_language("en"))
+        self.menu_language.addAction(self.action_lang_en)
+
+        self.lang_action_group = QActionGroup(self)
+        self.lang_action_group.addAction(self.action_lang_zh)
+        self.lang_action_group.addAction(self.action_lang_en)
+        self.action_lang_zh.setChecked(getattr(self, 'current_lang', 'zh') == 'zh')
+        self.action_lang_en.setChecked(getattr(self, 'current_lang', 'zh') == 'en')
+
+        help_menu.addSeparator()
         
         # 查看许可证
         self.action_view_license = QAction("📄 查看许可证", self)
@@ -1052,17 +1089,21 @@ class MainWindow(QMainWindow):
 
         script_path = self._resolve_analyze_nav_log_script()
         if script_path is None:
-            self.ui_utils.append_info("❌ 未找到日志报告脚本 tools/analyze_nav_log.py")
+            self.ui_utils.append_info(t("❌ 未找到日志报告脚本 tools/analyze_nav_log.py", "❌ Report script tools/analyze_nav_log.py not found"))
             return
 
         if getattr(self, '_nav_report_proc', None) is not None and self._nav_report_proc.state() != QProcess.NotRunning:
-            self.ui_utils.append_info("⏳ 航行报告正在生成中，请稍候...")
+            self.ui_utils.append_info(t("⏳ 航行报告正在生成中，请稍候...", "⏳ Generating navigation report, please wait..."))
             return
 
-        self.ui_utils.append_info("📊 正在分析 ~/usv_logs 最新会话并生成交互式 HTML 报告...")
+        cur_lang = getattr(self, 'current_lang', 'zh')
+        self.ui_utils.append_info(t(
+            "📊 正在分析 ~/usv_logs 最新会话并生成交互式 HTML 报告...",
+            "📊 Analyzing latest ~/usv_logs session and generating interactive HTML report...",
+        ))
         if hasattr(self, 'btn_hud_nav_report'):
             self.btn_hud_nav_report.setEnabled(False)
-            self.btn_hud_nav_report.setText("⏳ 生成中...")
+            self.btn_hud_nav_report.setText(t("⏳ 生成中...", "⏳ Generating..."))
 
         proc = QProcess(self)
         self._nav_report_proc = proc
@@ -1070,7 +1111,7 @@ class MainWindow(QMainWindow):
         def _on_finished(exit_code, _exit_status):
             if hasattr(self, 'btn_hud_nav_report'):
                 self.btn_hud_nav_report.setEnabled(True)
-                self.btn_hud_nav_report.setText("📈 航行报告")
+                self.btn_hud_nav_report.setText(tr('hud_btn_report', getattr(self, 'current_lang', 'zh')))
             out_txt = bytes(proc.readAllStandardOutput()).decode('utf-8', errors='replace')
             err_txt = bytes(proc.readAllStandardError()).decode('utf-8', errors='replace')
             html_file = None
@@ -1090,7 +1131,7 @@ class MainWindow(QMainWindow):
                 self.ui_utils.append_info(f"⚠️ 航行报告生成异常 (code={exit_code}): {' | '.join(tail)}")
 
         proc.finished.connect(_on_finished)
-        proc.start(sys.executable, [str(script_path), '--latest-session'])
+        proc.start(sys.executable, [str(script_path), '--latest-session', '--lang', cur_lang])
 
     def _is_dark_theme(self):
         """判断当前是否为深色主题"""
@@ -1164,6 +1205,7 @@ class MainWindow(QMainWindow):
                     except Exception:
                         pass
             self._update_hud_bar_style(theme_name)
+            self._update_floating_chrome_style(theme_name)
         else:
             QMessageBox.warning(self, "主题切换失败", f"无法加载主题: {theme_name}")
             # 回滚Checkbox状态
@@ -1182,43 +1224,66 @@ class MainWindow(QMainWindow):
         if is_dark:
             # ============ DARK THEME ============
             
-            # Mission Dashboard Style
+            # Mission Dashboard Style (半透明玻璃质感悬浮 HUD)
             dashboard_style = """
                 QFrame#missionDashboard {
-                    background-color: #0a192f;
-                    border: 1px solid #00f2ff;
-                    border-radius: 5px;
+                    background-color: rgba(8, 18, 32, 192);
+                    border: 1px solid rgba(0, 242, 255, 135);
+                    border-radius: 8px;
                 }
                 QLabel#dbTitle {
-                    font-family: "Impact", sans-serif;
-                    font-size: 10pt;
-                    color: #000;
-                    background-color: #00f2ff;
-                    padding: 2px 5px;
+                    font-family: "DejaVu Sans", "Segoe UI", sans-serif;
+                    font-size: 8.5pt;
+                    color: #04131f;
+                    background-color: rgba(0, 242, 255, 225);
+                    border-radius: 3px;
+                    padding: 1px 6px;
                     font-weight: bold;
                 }
                 QLabel#dbState {
-                    font-family: "Consolas", monospace;
-                    font-size: 10pt;
+                    font-family: "Consolas", "DejaVu Sans Mono", monospace;
+                    font-size: 9pt;
                     color: #00f2ff;
+                    background: transparent;
+                    font-weight: bold;
+                }
+                QLabel#dbPercent {
+                    font-family: "Consolas", "DejaVu Sans Mono", monospace;
+                    font-size: 10.5pt;
+                    color: #e6fbff;
+                    background: transparent;
                     font-weight: bold;
                 }
                 QLabel#dbInfo {
-                    font-family: "Consolas", monospace;
-                    font-size: 10pt;
-                    color: #66f7ff;
+                    font-family: "Consolas", "DejaVu Sans Mono", monospace;
+                    font-size: 8.5pt;
+                    color: rgba(168, 232, 255, 235);
+                    background-color: rgba(18, 38, 62, 130);
+                    border: 1px solid rgba(0, 242, 255, 45);
+                    border-radius: 4px;
+                    padding: 2px 5px;
+                }
+                QPushButton#dbCollapseBtn {
+                    background-color: rgba(255, 255, 255, 18);
+                    color: #9beeff;
+                    border: 1px solid rgba(0, 242, 255, 70);
+                    border-radius: 4px;
+                    font-size: 9pt;
+                    font-weight: bold;
+                    padding: 0px;
+                }
+                QPushButton#dbCollapseBtn:hover {
+                    background-color: rgba(0, 242, 255, 55);
+                    color: #ffffff;
                 }
                 QProgressBar#dbProgress {
-                    border: 1px solid #00f2ff;
-                    border-radius: 2px;
-                    text-align: center;
-                    color: #ffffff;
-                    background-color: #001122;
-                    font-family: "Consolas", monospace;
-                    font-weight: bold;
+                    border: 1px solid rgba(0, 242, 255, 120);
+                    border-radius: 4px;
+                    background-color: rgba(2, 12, 24, 175);
                 }
                 QProgressBar#dbProgress::chunk {
-                    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #004e92, stop:1 #00f2ff);
+                    border-radius: 3px;
+                    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #0077b6, stop:1 #00f2ff);
                 }
             """
             
@@ -1258,42 +1323,65 @@ class MainWindow(QMainWindow):
             # Blue accent: #0078d7
             # Backgrounds: White (#ffffff) or Light Gray (#f5f5f5)
             
-            # Mission Dashboard Style
+            # Mission Dashboard Style (浅色半透明玻璃悬浮 HUD)
             dashboard_style = """
                 QFrame#missionDashboard {
-                    background-color: #ffffff;
-                    border: 1px solid #0078d7;
-                    border-radius: 5px;
+                    background-color: rgba(255, 255, 255, 212);
+                    border: 1px solid rgba(0, 120, 215, 150);
+                    border-radius: 8px;
                 }
                 QLabel#dbTitle {
-                    font-family: "Segoe UI Black", "Arial Black", sans-serif;
-                    font-size: 10pt;
+                    font-family: "DejaVu Sans", "Segoe UI", sans-serif;
+                    font-size: 8.5pt;
                     color: #ffffff;
-                    background-color: #0078d7;
-                    padding: 2px 5px;
+                    background-color: rgba(0, 120, 215, 235);
+                    border-radius: 3px;
+                    padding: 1px 6px;
                     font-weight: bold;
                 }
                 QLabel#dbState {
-                    font-family: "Consolas", monospace;
-                    font-size: 10pt;
+                    font-family: "Consolas", "DejaVu Sans Mono", monospace;
+                    font-size: 9pt;
                     color: #0078d7;
+                    background: transparent;
+                    font-weight: bold;
+                }
+                QLabel#dbPercent {
+                    font-family: "Consolas", "DejaVu Sans Mono", monospace;
+                    font-size: 10.5pt;
+                    color: #0d2b45;
+                    background: transparent;
                     font-weight: bold;
                 }
                 QLabel#dbInfo {
-                    font-family: "Consolas", monospace;
-                    font-size: 10pt;
-                    color: #333333;
+                    font-family: "Consolas", "DejaVu Sans Mono", monospace;
+                    font-size: 8.5pt;
+                    color: #1f364d;
+                    background-color: rgba(230, 242, 255, 175);
+                    border: 1px solid rgba(0, 120, 215, 55);
+                    border-radius: 4px;
+                    padding: 2px 5px;
+                }
+                QPushButton#dbCollapseBtn {
+                    background-color: rgba(0, 120, 215, 18);
+                    color: #005a9e;
+                    border: 1px solid rgba(0, 120, 215, 85);
+                    border-radius: 4px;
+                    font-size: 9pt;
+                    font-weight: bold;
+                    padding: 0px;
+                }
+                QPushButton#dbCollapseBtn:hover {
+                    background-color: rgba(0, 120, 215, 45);
+                    color: #003a6b;
                 }
                 QProgressBar#dbProgress {
-                    border: 1px solid #0078d7;
-                    border-radius: 2px;
-                    text-align: center;
-                    color: #ffffff;
-                    background-color: #f0f0f0;
-                    font-family: "Consolas", monospace;
-                    font-weight: bold;
+                    border: 1px solid rgba(0, 120, 215, 130);
+                    border-radius: 4px;
+                    background-color: rgba(232, 240, 248, 195);
                 }
                 QProgressBar#dbProgress::chunk {
+                    border-radius: 3px;
                     background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #4da6ff, stop:1 #0078d7);
                 }
             """
@@ -1506,11 +1594,12 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 """
-        QMessageBox.about(self, "许可证 (License)", license_text)
+        QMessageBox.about(self, t("许可证 (License)", "License"), license_text)
 
     def show_privacy_dialog(self):
         """显示隐私说明对话框"""
-        privacy_text = """
+        privacy_text = t(
+            """
 隐私说明 (Privacy Policy)
 
 1. 数据收集：
@@ -1526,12 +1615,31 @@ limitations under the License.
    本软件可能需要读取本地文件的权限以加载地图配置、任务文件和保存日志。
 
 如果您对数据安全有任何疑问，请联系 USV 开发团队。
-"""
-        QMessageBox.about(self, "隐私说明", privacy_text)
+""",
+            """
+Privacy Policy
+
+1. Data Collection:
+   Ground Station GUI operates as a local control terminal communicating only with vehicles over your local ROS 2 network. No personal, mission, or telemetry data is uploaded to any external server.
+
+2. Data Usage:
+   All logs, mission waypoints, and parameters are stored strictly on your local computer for playback, diagnostics, and system configuration.
+
+3. Communication Security:
+   Standard ROS 2 protocols are used. Running within a protected LAN or VPN is recommended to prevent unauthorized command injection.
+
+4. Permissions:
+   Local filesystem access is used solely for loading mission files, configurations, and saving logs.
+
+For any security inquiries, please contact the USV Team.
+""",
+        )
+        QMessageBox.about(self, t("隐私说明", "Privacy Policy"), privacy_text)
 
     def show_about_dialog(self):
         """显示关于对话框"""
-        about_text = """
+        about_text = t(
+            """
 <h3>Ground Station GUI</h3>
 <p>Version 2.0.0 (2026)</p>
 <p>Developed by <b>USV Team</b></p>
@@ -1547,8 +1655,26 @@ limitations under the License.
 </ul>
 <p>基于 ROS 2 和 PyQt5 构建。</p>
 <p>Copyright © 2026 USV Team. All rights reserved.</p>
-"""
-        QMessageBox.about(self, "关于 Ground Station", about_text)
+""",
+            """
+<h3>Ground Station GUI</h3>
+<p>Version 2.0.0 (2026)</p>
+<p>Developed by <b>USV Team</b></p>
+<hr>
+<p>An advanced ground control station designed for heterogeneous air-sea vehicle swarms.</p>
+<p><b>Key Features:</b></p>
+<ul>
+    <li>Real-time 3D/2D multi-vehicle telemetry &amp; visualization</li>
+    <li>Cluster mission planning, choreography &amp; dispatch</li>
+    <li>Geofence safety &amp; 3D collision avoidance</li>
+    <li>Live trajectory playback &amp; flight analytics</li>
+    <li>Remote parameter configuration &amp; diagnostics</li>
+</ul>
+<p>Built with ROS 2 and PyQt5.</p>
+<p>Copyright © 2026 USV Team. All rights reserved.</p>
+""",
+        )
+        QMessageBox.about(self, t("关于 Ground Station", "About Ground Station"), about_text)
 
     def _init_text_edit_context_menus(self):
         """初始化消息框的右键清空功能"""
@@ -1626,7 +1752,7 @@ limitations under the License.
         self.main_3d_stage = QWidget()
         stage_layout = QVBoxLayout(self.main_3d_stage)
         stage_layout.setContentsMargins(0, 0, 0, 0)
-        stage_layout.setSpacing(4)
+        stage_layout.setSpacing(0)
 
         self._init_top_hud_bar(stage_layout)
 
@@ -1636,6 +1762,14 @@ limitations under the License.
         self.usv_plot_window.request_fill_departed_callback = self._handle_plot_fill_departed
         self.usv_plot_window.usv_selected_callback = self._handle_plot_usv_selected
         stage_layout.addWidget(self.usv_plot_window, stretch=1)
+
+        # 零边距铺满主窗口
+        self.ui.centralLayout.setContentsMargins(0, 0, 0, 0)
+        self.ui.centralLayout.setSpacing(0)
+
+        # 将任务总进度 HUD（右上角）与极简沉浸控制胶囊（左上角）叠加在运动画布之上
+        self._init_mission_dashboard(self.usv_plot_window.view_stack)
+        self._init_floating_chrome_capsule(self.usv_plot_window.view_stack)
 
         self.workspace_v_splitter.addWidget(self.main_3d_stage)
         self.workspace_v_splitter.setStretchFactor(0, 1)
@@ -1680,163 +1814,346 @@ limitations under the License.
         self._update_side_tab_style(self.style_manager.current_theme)
         self._update_feedback_tab_style(self.style_manager.current_theme)
         self._update_hud_bar_style(self.style_manager.current_theme)
+        self._update_floating_chrome_style(self.style_manager.current_theme)
+
+        # 6. 注册窗口级快捷键（确保菜单栏隐藏时 F1/F2/F3/F4/F11/Esc 依然 100% 灵敏响应）
+        self._init_immersive_shortcuts()
+
+        # 7. 默认隐藏菜单栏、顶部控制按钮条、态势图工具条和状态栏，让运动窗口最大化
+        self.set_ui_chrome_visible(False)
+
+        # 8. 应用持久化语言设置 (zh / en)
+        self.apply_language(getattr(self, 'current_lang', 'zh'))
 
     def _init_top_hud_bar(self, parent_layout):
-        """初始化 3D 主界面顶部的紧凑型任务仪表盘与弹性窗口呼出栏"""
+        """初始化 3D 主界面顶部分组式快捷工具栏（有层次、有分类、语义配色清晰）"""
         from PyQt5.QtWidgets import QScrollArea
         self.hud_scroll_area = QScrollArea()
         self.hud_scroll_area.setFrameShape(QFrame.NoFrame)
         self.hud_scroll_area.setWidgetResizable(True)
         self.hud_scroll_area.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.hud_scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        self.hud_scroll_area.setFixedHeight(52)
+        self.hud_scroll_area.setFixedHeight(64)
         self.hud_scroll_area.setStyleSheet("QScrollArea { background: transparent; border: none; }")
 
         self.hud_bar = QFrame()
         self.hud_bar.setObjectName("main3DHudBar")
         hud_layout = QHBoxLayout(self.hud_bar)
         hud_layout.setContentsMargins(6, 4, 6, 4)
-        hud_layout.setSpacing(4)
+        hud_layout.setSpacing(8)
 
-        # 弹性窗口呼出按钮组
-        self.btn_elastic_fleet = QPushButton("☷ 集群/离群列表 (0/0)")
+        self._hud_group_labels = []
+
+        def _make_group(title: str):
+            box = QFrame()
+            box.setObjectName("hudGroup")
+            vbox = QVBoxLayout(box)
+            vbox.setContentsMargins(6, 2, 6, 4)
+            vbox.setSpacing(2)
+            lbl = QLabel(title)
+            lbl.setObjectName("hudGroupTitle")
+            vbox.addWidget(lbl)
+            self._hud_group_labels.append(lbl)
+            row = QHBoxLayout()
+            row.setContentsMargins(0, 0, 0, 0)
+            row.setSpacing(4)
+            vbox.addLayout(row)
+            hud_layout.addWidget(box)
+            return row
+
+        def _make_inner_sep():
+            sep = QFrame()
+            sep.setObjectName("hudInnerSep")
+            sep.setFrameShape(QFrame.VLine)
+            sep.setFixedWidth(1)
+            sep.setFixedHeight(20)
+            return sep
+
+        def _cfg_btn(btn: QPushButton, role: str = "neutral"):
+            btn.setFixedHeight(28)
+            btn.setProperty("hudRole", role)
+            return btn
+
+        # ── 分组 1：视图面板 ──
+        view_row = _make_group("视图面板")
+        self.btn_elastic_fleet = _cfg_btn(QPushButton("☷ 集群/离群 (0)"), "view")
         self.btn_elastic_fleet.setCheckable(True)
         self.btn_elastic_fleet.setToolTip("弹出或隐藏『集群与离群列表及全套控制按钮』弹性窗口 (F2)")
         self.btn_elastic_fleet.clicked.connect(
             lambda checked: self.set_elastic_panel_visible('fleet', checked)
         )
-        hud_layout.addWidget(self.btn_elastic_fleet)
+        view_row.addWidget(self.btn_elastic_fleet)
 
-        self.btn_elastic_table = QPushButton("📊 导航反馈表")
+        self.btn_elastic_table = _cfg_btn(QPushButton("📊 导航反馈"), "view")
         self.btn_elastic_table.setCheckable(True)
         self.btn_elastic_table.setToolTip("弹出或隐藏『实时导航距离/航向/3D避碰反馈表』弹性窗口 (F3)")
         self.btn_elastic_table.clicked.connect(
             lambda checked: self.set_elastic_panel_visible('feedback_table', checked)
         )
-        hud_layout.addWidget(self.btn_elastic_table)
+        view_row.addWidget(self.btn_elastic_table)
 
-        self.btn_elastic_inspector = QPushButton("🗂 详情/队列/日志")
+        self.btn_elastic_inspector = _cfg_btn(QPushButton("🗂 详情/日志"), "view")
         self.btn_elastic_inspector.setCheckable(True)
         self.btn_elastic_inspector.setToolTip("弹出或隐藏『单机详情、导航、任务队列、编舞与系统日志』弹性窗口 (F4)")
         self.btn_elastic_inspector.clicked.connect(
             lambda checked: self.set_elastic_panel_visible('inspector', checked)
         )
-        hud_layout.addWidget(self.btn_elastic_inspector)
+        view_row.addWidget(self.btn_elastic_inspector)
 
-        # 分隔符
-        sep1 = QFrame()
-        sep1.setFrameShape(QFrame.VLine)
-        sep1.setFrameShadow(QFrame.Sunken)
-        hud_layout.addWidget(sep1)
-
-        # 快捷集群操作镜像按钮（与集群面板完全同步，无需弹窗即可在3D主界面直接控场）
-        self.btn_hud_load_task = QPushButton("📂 加载任务")
-        self.btn_hud_load_task.setToolTip("加载 XML/JSON 三维或二维集群任务文件")
-        self.btn_hud_load_task.clicked.connect(lambda: self.task_manager.read_data_from_file())
-        hud_layout.addWidget(self.btn_hud_load_task)
-
-        self.btn_hud_cluster_arm = QPushButton("🔓 集群解锁")
+        # ── 分组 2：武装与模式 ──
+        flight_row = _make_group("武装与模式")
+        self.btn_hud_cluster_arm = _cfg_btn(QPushButton("🔓 解锁"), "arm")
+        self.btn_hud_cluster_arm.setToolTip("集群一键解锁 (Arm)")
         self.btn_hud_cluster_arm.clicked.connect(self.set_cluster_arming_command)
-        hud_layout.addWidget(self.btn_hud_cluster_arm)
+        flight_row.addWidget(self.btn_hud_cluster_arm)
 
-        self.btn_hud_cluster_disarm = QPushButton("🔒 集群加锁")
+        self.btn_hud_cluster_disarm = _cfg_btn(QPushButton("🔒 加锁"), "disarm")
+        self.btn_hud_cluster_disarm.setToolTip("集群一键加锁 (Disarm)")
         self.btn_hud_cluster_disarm.clicked.connect(self.cluster_disarming_command)
-        hud_layout.addWidget(self.btn_hud_cluster_disarm)
+        flight_row.addWidget(self.btn_hud_cluster_disarm)
 
-        self.btn_hud_cluster_stabilized = QPushButton("⚖️ STABILIZED")
+        flight_row.addWidget(_make_inner_sep())
+
+        self.btn_hud_cluster_stabilized = _cfg_btn(QPushButton("⚖️ STABILIZED"), "mode")
+        self.btn_hud_cluster_stabilized.setToolTip("切换集群至 STABILIZED 稳态模式")
         self.btn_hud_cluster_stabilized.clicked.connect(self.set_cluster_stabilized_command)
-        hud_layout.addWidget(self.btn_hud_cluster_stabilized)
+        flight_row.addWidget(self.btn_hud_cluster_stabilized)
 
-        self.btn_hud_cluster_hold = QPushButton("⚓ HOLD")
+        self.btn_hud_cluster_hold = _cfg_btn(QPushButton("⚓ HOLD"), "mode")
+        self.btn_hud_cluster_hold.setToolTip("切换集群至 HOLD 原地驻留模式")
         self.btn_hud_cluster_hold.clicked.connect(self.set_cluster_hold_command)
-        hud_layout.addWidget(self.btn_hud_cluster_hold)
+        flight_row.addWidget(self.btn_hud_cluster_hold)
 
-        self.btn_hud_cluster_takeoff = QPushButton("🛫 起飞")
+        # ── 分组 3：3D 起降 ──
+        vtol_row = _make_group("3D 起降")
+        self.btn_hud_cluster_takeoff = _cfg_btn(QPushButton("🛫 起飞"), "vtol")
         self.btn_hud_cluster_takeoff.setToolTip("3D载体垂直起飞至设定预高度（到位后方可触发路径程序集群动作）")
         self.btn_hud_cluster_takeoff.clicked.connect(self.cluster_takeoff_command)
-        hud_layout.addWidget(self.btn_hud_cluster_takeoff)
+        vtol_row.addWidget(self.btn_hud_cluster_takeoff)
 
-        self.btn_hud_cluster_land = QPushButton("🛬 降落")
+        self.btn_hud_cluster_land = _cfg_btn(QPushButton("🛬 降落"), "vtol")
         self.btn_hud_cluster_land.setToolTip("3D载体垂直降落至设定降落高度并自动锁桨保护（需再次手动解锁恢复）")
         self.btn_hud_cluster_land.clicked.connect(self.cluster_land_command)
-        hud_layout.addWidget(self.btn_hud_cluster_land)
+        vtol_row.addWidget(self.btn_hud_cluster_land)
 
-        self.btn_hud_cluster_start = QPushButton("▶ 启动集群任务")
+        # ── 分组 4：集群任务 ──
+        mission_row = _make_group("集群任务")
+        self.btn_hud_load_task = _cfg_btn(QPushButton("📂 加载任务"), "neutral")
+        self.btn_hud_load_task.setToolTip("加载 XML/JSON 三维或二维集群任务文件")
+        self.btn_hud_load_task.clicked.connect(lambda: self.task_manager.read_data_from_file())
+        mission_row.addWidget(self.btn_hud_load_task)
+
+        self.btn_hud_cluster_start = _cfg_btn(QPushButton("▶ 启动集群任务"), "primary")
+        self.btn_hud_cluster_start.setToolTip("启动或暂停/恢复当前集群任务")
         self.btn_hud_cluster_start.clicked.connect(self.toggle_cluster_task)
-        hud_layout.addWidget(self.btn_hud_cluster_start)
+        mission_row.addWidget(self.btn_hud_cluster_start)
 
-        self.btn_hud_cluster_stop = QPushButton("⏹ 停止")
+        self.btn_hud_cluster_stop = _cfg_btn(QPushButton("⏹ 停止"), "danger")
+        self.btn_hud_cluster_stop.setToolTip("立即停止当前集群任务 / 编队")
         self.btn_hud_cluster_stop.clicked.connect(self.stop_cluster_task)
-        hud_layout.addWidget(self.btn_hud_cluster_stop)
+        mission_row.addWidget(self.btn_hud_cluster_stop)
 
-        self.btn_hud_nav_report = QPushButton("📈 航行报告")
+        mission_row.addWidget(_make_inner_sep())
+
+        self.btn_hud_nav_report = _cfg_btn(QPushButton("📈 航行报告"), "neutral")
         self.btn_hud_nav_report.setToolTip("分析 ~/usv_logs 最新异构 2D/3D 会话并打开交互式 HTML 报告 (Ctrl+R)")
         self.btn_hud_nav_report.clicked.connect(self.generate_latest_nav_report)
-        hud_layout.addWidget(self.btn_hud_nav_report)
+        mission_row.addWidget(self.btn_hud_nav_report)
 
         hud_layout.addStretch(1)
-
-        # 内嵌紧凑型科幻任务仪表盘（保留完整字段属性供 _update_mission_dashboard 驱动）
-        self._init_mission_dashboard(hud_layout)
 
         self.hud_scroll_area.setWidget(self.hud_bar)
         parent_layout.addWidget(self.hud_scroll_area)
 
     def _update_hud_bar_style(self, theme_name):
-        """更新 3D 主界面顶部 HUD 栏样式"""
+        """更新 3D 主界面顶部分组快捷工具栏样式（层次分组 + 语义配色）"""
         if not hasattr(self, 'hud_bar'):
             return
         is_dark = (theme_name != 'light')
         if is_dark:
             self.hud_bar.setStyleSheet("""
                 QFrame#main3DHudBar {
-                    background-color: #0d1624;
-                    border: 1px solid #1e3a5f;
+                    background-color: #0b1422;
+                    border: 1px solid #1b324e;
                     border-radius: 6px;
                 }
+                QFrame#hudGroup {
+                    background-color: rgba(18, 33, 52, 165);
+                    border: 1px solid #223f63;
+                    border-radius: 6px;
+                }
+                QLabel#hudGroupTitle {
+                    color: #6ea8d6;
+                    font-size: 8pt;
+                    font-weight: 700;
+                    letter-spacing: 0.5px;
+                    background: transparent;
+                    padding-left: 2px;
+                }
+                QFrame#hudInnerSep {
+                    background-color: #2c4c70;
+                    border: none;
+                }
                 QFrame#main3DHudBar QPushButton {
-                    background-color: #162436;
+                    background-color: #16263a;
                     color: #dcebf7;
                     border: 1px solid #2b4c6f;
                     border-radius: 4px;
-                    padding: 3px 6px;
-                    font-size: 10pt;
+                    padding: 2px 9px;
+                    font-size: 9.5pt;
                     font-weight: 600;
                 }
                 QFrame#main3DHudBar QPushButton:hover {
-                    border-color: #00f2ff;
+                    background-color: #1f3652;
+                    border-color: #4fc3f7;
                     color: #ffffff;
+                }
+                QFrame#main3DHudBar QPushButton:pressed {
+                    background-color: #112031;
                 }
                 QFrame#main3DHudBar QPushButton:checked {
                     background-color: #005f73;
                     color: #00f2ff;
                     border: 1px solid #00f2ff;
                 }
+                QFrame#main3DHudBar QPushButton[hudRole="arm"] {
+                    background-color: rgba(27, 94, 32, 110);
+                    border: 1px solid #2e7d32;
+                    color: #b9f6ca;
+                }
+                QFrame#main3DHudBar QPushButton[hudRole="arm"]:hover {
+                    background-color: rgba(46, 125, 50, 175);
+                    border-color: #69f0ae;
+                    color: #ffffff;
+                }
+                QFrame#main3DHudBar QPushButton[hudRole="disarm"] {
+                    background-color: rgba(130, 74, 14, 110);
+                    border: 1px solid #b26a00;
+                    color: #ffe082;
+                }
+                QFrame#main3DHudBar QPushButton[hudRole="disarm"]:hover {
+                    background-color: rgba(178, 106, 0, 170);
+                    border-color: #ffd54f;
+                    color: #ffffff;
+                }
+                QFrame#main3DHudBar QPushButton[hudRole="vtol"] {
+                    background-color: rgba(30, 60, 108, 140);
+                    border: 1px solid #3969a8;
+                    color: #cfe4ff;
+                }
+                QFrame#main3DHudBar QPushButton[hudRole="vtol"]:hover {
+                    background-color: rgba(44, 88, 152, 200);
+                    border-color: #7cc4ff;
+                    color: #ffffff;
+                }
+                QFrame#main3DHudBar QPushButton[hudRole="primary"] {
+                    background-color: #0077a8;
+                    border: 1px solid #00d4ff;
+                    color: #ffffff;
+                    font-weight: 700;
+                }
+                QFrame#main3DHudBar QPushButton[hudRole="primary"]:hover {
+                    background-color: #0092cc;
+                    border-color: #66f7ff;
+                }
+                QFrame#main3DHudBar QPushButton[hudRole="danger"] {
+                    background-color: #b71c1c;
+                    border: 1px solid #ef5350;
+                    color: #ffffff;
+                    font-weight: 700;
+                }
+                QFrame#main3DHudBar QPushButton[hudRole="danger"]:hover {
+                    background-color: #d32f2f;
+                    border-color: #ff8a80;
+                }
             """)
         else:
             self.hud_bar.setStyleSheet("""
                 QFrame#main3DHudBar {
-                    background-color: #f3f8fe;
-                    border: 1px solid #bfd6ee;
+                    background-color: #eef4fb;
+                    border: 1px solid #c3d6ea;
                     border-radius: 6px;
+                }
+                QFrame#hudGroup {
+                    background-color: #f9fcff;
+                    border: 1px solid #cddff2;
+                    border-radius: 6px;
+                }
+                QLabel#hudGroupTitle {
+                    color: #4f6d8a;
+                    font-size: 8pt;
+                    font-weight: 700;
+                    letter-spacing: 0.5px;
+                    background: transparent;
+                    padding-left: 2px;
+                }
+                QFrame#hudInnerSep {
+                    background-color: #c5d6e8;
+                    border: none;
                 }
                 QFrame#main3DHudBar QPushButton {
                     background-color: #ffffff;
                     color: #1f364d;
                     border: 1px solid #b8cfe5;
                     border-radius: 4px;
-                    padding: 3px 6px;
-                    font-size: 10pt;
+                    padding: 2px 9px;
+                    font-size: 9.5pt;
                     font-weight: 600;
                 }
                 QFrame#main3DHudBar QPushButton:hover {
+                    background-color: #edf5ff;
                     border-color: #0078d7;
-                    color: #0078d7;
+                    color: #005a9e;
                 }
                 QFrame#main3DHudBar QPushButton:checked {
                     background-color: #d9ecff;
                     color: #005a9e;
                     border: 1px solid #0078d7;
+                }
+                QFrame#main3DHudBar QPushButton[hudRole="arm"] {
+                    background-color: #e8f5e9;
+                    border: 1px solid #66bb6a;
+                    color: #1b5e20;
+                }
+                QFrame#main3DHudBar QPushButton[hudRole="arm"]:hover {
+                    background-color: #c8e6c9;
+                    border-color: #2e7d32;
+                }
+                QFrame#main3DHudBar QPushButton[hudRole="disarm"] {
+                    background-color: #fff8e1;
+                    border: 1px solid #ffb74d;
+                    color: #8d4e00;
+                }
+                QFrame#main3DHudBar QPushButton[hudRole="disarm"]:hover {
+                    background-color: #ffecb3;
+                    border-color: #f57c00;
+                }
+                QFrame#main3DHudBar QPushButton[hudRole="vtol"] {
+                    background-color: #e3f2fd;
+                    border: 1px solid #64b5f6;
+                    color: #0d47a1;
+                }
+                QFrame#main3DHudBar QPushButton[hudRole="vtol"]:hover {
+                    background-color: #bbdefb;
+                    border-color: #1976d2;
+                }
+                QFrame#main3DHudBar QPushButton[hudRole="primary"] {
+                    background-color: #0078d7;
+                    border: 1px solid #005a9e;
+                    color: #ffffff;
+                    font-weight: 700;
+                }
+                QFrame#main3DHudBar QPushButton[hudRole="primary"]:hover {
+                    background-color: #106ebe;
+                }
+                QFrame#main3DHudBar QPushButton[hudRole="danger"] {
+                    background-color: #d32f2f;
+                    border: 1px solid #b71c1c;
+                    color: #ffffff;
+                    font-weight: 700;
+                }
+                QFrame#main3DHudBar QPushButton[hudRole="danger"]:hover {
+                    background-color: #e53935;
                 }
             """)
 
@@ -1852,9 +2169,393 @@ limitations under the License.
             panel.toggle_panel()
 
     def hide_all_elastic_panels(self):
-        """一键收起所有弹性窗口，回到纯净全屏 3D 态势反馈界面"""
+        """一键收起所有弹性窗口及顶部菜单/按钮栏，回到纯净全屏 3D 态势反馈界面"""
         for panel in getattr(self, 'elastic_panels', {}).values():
             panel.hide_panel()
+        if getattr(self, '_ui_chrome_visible', False):
+            self.set_ui_chrome_visible(False)
+
+    # ==================== 沉浸式运动窗口：隐藏菜单/按钮 + 全屏控制 ====================
+
+    def _init_immersive_shortcuts(self):
+        """绑定窗口级快捷键，确保菜单栏隐藏时所有快捷控制仍可直接触发"""
+        self._sc_toggle_chrome = QShortcut(QKeySequence("F1"), self)
+        self._sc_toggle_chrome.activated.connect(self.toggle_ui_chrome)
+
+        self._sc_toggle_chrome_alt = QShortcut(QKeySequence("Alt+M"), self)
+        self._sc_toggle_chrome_alt.activated.connect(self.toggle_ui_chrome)
+
+        self._sc_toggle_fullscreen = QShortcut(QKeySequence("F11"), self)
+        self._sc_toggle_fullscreen.activated.connect(self.toggle_fullscreen)
+
+        self._sc_fleet = QShortcut(QKeySequence("F2"), self)
+        self._sc_fleet.activated.connect(lambda: self.toggle_elastic_panel('fleet'))
+
+        self._sc_table = QShortcut(QKeySequence("F3"), self)
+        self._sc_table.activated.connect(lambda: self.toggle_elastic_panel('feedback_table'))
+
+        self._sc_inspector = QShortcut(QKeySequence("F4"), self)
+        self._sc_inspector.activated.connect(lambda: self.toggle_elastic_panel('inspector'))
+
+        self._sc_esc = QShortcut(QKeySequence("Escape"), self)
+        self._sc_esc.activated.connect(self.hide_all_elastic_panels)
+
+    def _init_floating_chrome_capsule(self, overlay_parent: QWidget):
+        """在运动窗口左上角叠加极简半透明悬浮胶囊（一键呼出/隐藏菜单与按钮、切换全屏）"""
+        self._chrome_capsule_host = overlay_parent
+        self.chrome_capsule = QFrame(overlay_parent)
+        self.chrome_capsule.setObjectName("floatingChromeCapsule")
+        self.chrome_capsule.setAttribute(Qt.WA_StyledBackground, True)
+
+        cap_layout = QHBoxLayout(self.chrome_capsule)
+        cap_layout.setContentsMargins(4, 3, 4, 3)
+        cap_layout.setSpacing(4)
+
+        self.btn_capsule_chrome = QPushButton("☰ 控制")
+        self.btn_capsule_chrome.setObjectName("capsuleBtn")
+        self.btn_capsule_chrome.setCheckable(True)
+        self.btn_capsule_chrome.setChecked(False)
+        self.btn_capsule_chrome.setFixedHeight(22)
+        self.btn_capsule_chrome.setToolTip("展开或隐藏顶部菜单栏与控制按钮栏 (F1 / Alt+M)")
+        self.btn_capsule_chrome.clicked.connect(self.set_ui_chrome_visible)
+        cap_layout.addWidget(self.btn_capsule_chrome)
+
+        self.btn_capsule_fullscreen = QPushButton("⛶ 全屏")
+        self.btn_capsule_fullscreen.setObjectName("capsuleBtn")
+        self.btn_capsule_fullscreen.setCheckable(True)
+        self.btn_capsule_fullscreen.setChecked(False)
+        self.btn_capsule_fullscreen.setFixedHeight(22)
+        self.btn_capsule_fullscreen.setToolTip("切换全屏幕 / 最大化模式 (F11)")
+        self.btn_capsule_fullscreen.clicked.connect(self.toggle_fullscreen)
+        cap_layout.addWidget(self.btn_capsule_fullscreen)
+
+        self._reposition_floating_chrome_capsule()
+
+    def _reposition_floating_chrome_capsule(self):
+        """将悬浮控制胶囊精准锚定在运动画布右下角（与左下角提示条齐平，完全避开左上/右上 HUD）"""
+        if not hasattr(self, 'chrome_capsule') or not hasattr(self, '_chrome_capsule_host'):
+            return
+        host = self._chrome_capsule_host
+        w = host.width()
+        h = host.height()
+        if w <= 0 or h <= 0:
+            return
+        cap_w, cap_h = 138, 28
+        x = max(10, w - cap_w - 12)
+        y = max(10, h - cap_h - 8)
+        self.chrome_capsule.setGeometry(x, y, cap_w, cap_h)
+        self.chrome_capsule.raise_()
+
+    def _update_floating_chrome_style(self, theme_name):
+        """同步悬浮控制胶囊的深浅主题样式"""
+        if not hasattr(self, 'chrome_capsule'):
+            return
+        is_dark = (theme_name != 'light')
+        if is_dark:
+            self.chrome_capsule.setStyleSheet("""
+                QFrame#floatingChromeCapsule {
+                    background-color: rgba(11, 20, 34, 150);
+                    border: 1px solid rgba(56, 128, 186, 110);
+                    border-radius: 14px;
+                }
+                QFrame#floatingChromeCapsule:hover {
+                    background-color: rgba(11, 20, 34, 225);
+                    border: 1px solid rgba(0, 229, 255, 180);
+                }
+                QPushButton#capsuleBtn {
+                    background-color: transparent;
+                    color: #cfe8ff;
+                    border: none;
+                    border-radius: 10px;
+                    padding: 0 7px;
+                    font-size: 8.5pt;
+                    font-weight: 600;
+                }
+                QPushButton#capsuleBtn:hover {
+                    background-color: rgba(0, 180, 255, 60);
+                    color: #ffffff;
+                }
+                QPushButton#capsuleBtn:checked {
+                    background-color: rgba(0, 160, 220, 130);
+                    color: #ffffff;
+                }
+            """)
+        else:
+            self.chrome_capsule.setStyleSheet("""
+                QFrame#floatingChromeCapsule {
+                    background-color: rgba(245, 248, 252, 185);
+                    border: 1px solid rgba(100, 130, 165, 140);
+                    border-radius: 14px;
+                }
+                QFrame#floatingChromeCapsule:hover {
+                    background-color: rgba(255, 255, 255, 240);
+                    border: 1px solid #1976D2;
+                }
+                QPushButton#capsuleBtn {
+                    background-color: transparent;
+                    color: #1f3347;
+                    border: none;
+                    border-radius: 10px;
+                    padding: 0 7px;
+                    font-size: 8.5pt;
+                    font-weight: 600;
+                }
+                QPushButton#capsuleBtn:hover {
+                    background-color: rgba(25, 118, 210, 35);
+                }
+                QPushButton#capsuleBtn:checked {
+                    background-color: rgba(25, 118, 210, 190);
+                    color: #ffffff;
+                }
+            """)
+
+    def is_ui_chrome_visible(self) -> bool:
+        """返回顶部菜单栏与控制按钮栏当前是否可见"""
+        return bool(getattr(self, '_ui_chrome_visible', False))
+
+    def set_ui_chrome_visible(self, visible: bool):
+        """统一显示或隐藏顶部菜单栏、大按钮控制条、态势图工具条与底部状态栏"""
+        vis = bool(visible)
+        self._ui_chrome_visible = vis
+
+        if hasattr(self.ui, 'menubar') and self.ui.menubar is not None:
+            self.ui.menubar.setVisible(vis)
+        if hasattr(self, 'hud_scroll_area') and self.hud_scroll_area is not None:
+            self.hud_scroll_area.setVisible(vis)
+        if hasattr(self, 'usv_plot_window') and hasattr(self.usv_plot_window, 'set_toolbar_visible'):
+            self.usv_plot_window.set_toolbar_visible(vis)
+        if hasattr(self.ui, 'statusbar') and self.ui.statusbar is not None:
+            self.ui.statusbar.setVisible(vis)
+
+        lang = getattr(self, 'current_lang', 'zh')
+        if hasattr(self, 'btn_capsule_chrome'):
+            self.btn_capsule_chrome.blockSignals(True)
+            self.btn_capsule_chrome.setChecked(vis)
+            self.btn_capsule_chrome.setText(tr('cap_controls_hide' if vis else 'cap_controls_show', lang))
+            self.btn_capsule_chrome.blockSignals(False)
+        if hasattr(self, 'action_toggle_ui_chrome'):
+            self.action_toggle_ui_chrome.blockSignals(True)
+            self.action_toggle_ui_chrome.setChecked(vis)
+            self.action_toggle_ui_chrome.blockSignals(False)
+
+        self._reposition_floating_chrome_capsule()
+        self._reposition_mission_dashboard()
+
+    def toggle_ui_chrome(self):
+        """切换顶部菜单与按钮栏显示/隐藏状态"""
+        self.set_ui_chrome_visible(not self.is_ui_chrome_visible())
+
+    def fit_to_screen_safely(self):
+        """
+        安全铺满屏幕工作区（兼容 WSLg/Wayland，彻底规避 Weston xdg_surface error 4 协议崩溃）。
+        - Wayland 后端：保持 WindowNoState，按主屏 availableGeometry 预留 CSD 边框余量后 resize
+        - 非 Wayland 后端：正常 showMaximized()
+        """
+        try:
+            platform = (QApplication.platformName() or "").lower()
+            is_wayland = ("wayland" in platform) or bool(os.environ.get("WAYLAND_DISPLAY"))
+            if is_wayland:
+                # 若当前已经处于最大化或全屏状态，不要再用 setGeometry/resize 冲突提交 buffer
+                if self.windowState() & (Qt.WindowMaximized | Qt.WindowFullScreen):
+                    return
+                screen = self.screen() or QApplication.primaryScreen()
+                if screen is not None:
+                    avail = screen.availableGeometry()
+                    # 预留 Qt5 Wayland CSD 标题栏/边框余量，既接近全屏又绝不触发 maximized 校验
+                    safe_w = max(800, avail.width() - 16)
+                    safe_h = max(600, avail.height() - 56)
+                    self.resize(safe_w, safe_h)
+            else:
+                self.showMaximized()
+        except Exception:
+            pass
+
+    def toggle_fullscreen(self, checked=None):
+        """切换全屏幕模式（F11）：全屏 ↔ 铺满屏幕"""
+        want_full = (not self.isFullScreen()) if checked is None else bool(checked)
+        if want_full:
+            if self.windowState() & Qt.WindowMaximized:
+                self.setWindowState(Qt.WindowNoState)
+            self.showFullScreen()
+        else:
+            self.showNormal()
+            QTimer.singleShot(80, self.fit_to_screen_safely)
+
+        is_full = want_full
+        lang = getattr(self, 'current_lang', 'zh')
+        if hasattr(self, 'btn_capsule_fullscreen'):
+            self.btn_capsule_fullscreen.blockSignals(True)
+            self.btn_capsule_fullscreen.setChecked(is_full)
+            self.btn_capsule_fullscreen.setText(tr('cap_fs_exit' if is_full else 'cap_fs_enter', lang))
+            self.btn_capsule_fullscreen.blockSignals(False)
+        if hasattr(self, 'action_toggle_fullscreen'):
+            self.action_toggle_fullscreen.blockSignals(True)
+            self.action_toggle_fullscreen.setChecked(is_full)
+            self.action_toggle_fullscreen.setText(tr('act_exit_fullscreen' if is_full else 'act_fullscreen', lang))
+            self.action_toggle_fullscreen.blockSignals(False)
+
+    def switch_language(self, lang: str):
+        """切换并持久化界面语言 (zh / en)"""
+        norm = lang if lang in SUPPORTED_LANGUAGES else 'zh'
+        self.current_lang = norm
+        if hasattr(self, 'settings'):
+            self.settings.setValue('language', norm)
+        self.apply_language(norm)
+        if hasattr(self, 'ui_utils') and self.ui_utils is not None:
+            self.ui_utils.append_info(tr('lang_switched_msg', norm))
+
+    def apply_language(self, lang: str):
+        """实时热刷新全界面中英文文本 (zh / en)"""
+        norm = set_language(lang)
+        self.current_lang = norm
+
+        # 0. 先对主窗与所有弹性子窗口递归执行自动控件树翻译（覆盖所有子标签/按钮/分组/占位符/Tooltip）
+        apply_widget_tree_language(self, norm)
+        for panel in getattr(self, 'elastic_panels', {}).values():
+            apply_widget_tree_language(panel, norm)
+
+        # 1. 应用与主窗口标题
+        self.setWindowTitle(tr('app_title', norm))
+        app = QApplication.instance()
+        if app is not None:
+            app.setApplicationName(tr('app_title', norm))
+            app.setApplicationDisplayName(tr('app_title', norm))
+
+        # 2. 菜单栏标题
+        if hasattr(self.ui, 'menuFile'):
+            self.ui.menuFile.setTitle(tr('menu_file', norm))
+        for attr, key in (
+            ('menu_view', 'menu_view'),
+            ('menu_usv', 'menu_usv'),
+            ('menu_coord', 'menu_coord'),
+            ('menu_led', 'menu_led'),
+            ('menu_formation', 'menu_formation'),
+            ('formation_type_menu', 'menu_formation_type'),
+            ('menu_tools', 'menu_tools'),
+            ('menu_settings', 'menu_settings'),
+            ('menu_theme', 'menu_theme'),
+            ('menu_help', 'menu_help'),
+            ('menu_language', 'menu_language'),
+        ):
+            m = getattr(self, attr, None)
+            if m is not None:
+                m.setTitle(tr(key, norm))
+
+        # 3. 菜单项
+        action_map = (
+            ('action_toggle_fleet_panel', 'act_fleet_panel'),
+            ('action_toggle_feedback_table', 'act_feedback_panel'),
+            ('action_toggle_inspector_panel', 'act_inspector_panel'),
+            ('action_toggle_ui_chrome', 'act_toggle_chrome'),
+            ('action_hide_all_elastic', 'act_hide_all'),
+            ('action_launch_usv_fleet', 'act_launch_fleet'),
+            ('action_set_area_offset', 'act_area_offset'),
+            ('action_led_infection_mode', 'act_led_infection'),
+            ('action_start_formation', 'act_start_formation'),
+            ('action_stop_formation', 'act_stop_formation'),
+            ('action_formation_v', 'act_fmt_v'),
+            ('action_formation_line', 'act_fmt_line'),
+            ('action_formation_column', 'act_fmt_col'),
+            ('action_formation_diamond', 'act_fmt_diamond'),
+            ('action_formation_triangle', 'act_fmt_tri'),
+            ('action_formation_s_shape', 'act_fmt_s'),
+            ('action_formation_escort', 'act_fmt_escort'),
+            ('action_adjust_spacing', 'act_fmt_spacing'),
+            ('action_set_home', 'act_set_home'),
+            ('action_geofence_settings', 'act_geofence'),
+            ('action_generate_nav_report', 'act_nav_report'),
+            ('action_theme_dark', 'act_theme_dark'),
+            ('action_theme_light', 'act_theme_light'),
+            ('action_lang_zh', 'lang_zh'),
+            ('action_lang_en', 'lang_en'),
+            ('action_view_license', 'act_license'),
+            ('action_view_privacy', 'act_privacy'),
+            ('action_about', 'act_about'),
+        )
+        for attr, key in action_map:
+            act = getattr(self, attr, None)
+            if act is not None:
+                act.setText(tr(key, norm))
+
+        if hasattr(self, 'action_toggle_fullscreen'):
+            self.action_toggle_fullscreen.setText(
+                tr('act_exit_fullscreen' if self.isFullScreen() else 'act_fullscreen', norm)
+            )
+        if hasattr(self, 'action_lang_zh'):
+            self.action_lang_zh.setChecked(norm == 'zh')
+        if hasattr(self, 'action_lang_en'):
+            self.action_lang_en.setChecked(norm == 'en')
+
+        # 4. 顶部 HUD 分组与按钮
+        grp_keys = ('hud_grp_view', 'hud_grp_flight', 'hud_grp_vtol', 'hud_grp_mission')
+        for lbl, gkey in zip(getattr(self, '_hud_group_labels', []), grp_keys):
+            lbl.setText(tr(gkey, norm))
+
+        n_fleet = len(self.list_manager.get_usv_list()) if hasattr(self, 'list_manager') else 0
+        if hasattr(self, 'btn_elastic_fleet'):
+            self.btn_elastic_fleet.setText(tr('hud_btn_fleet', norm, n=n_fleet))
+
+        btn_map = (
+            ('btn_elastic_table', 'hud_btn_table'),
+            ('btn_elastic_inspector', 'hud_btn_inspector'),
+            ('btn_hud_cluster_arm', 'hud_btn_arm'),
+            ('btn_hud_cluster_disarm', 'hud_btn_disarm'),
+            ('btn_hud_cluster_stabilized', 'hud_btn_stab'),
+            ('btn_hud_cluster_hold', 'hud_btn_hold'),
+            ('btn_hud_cluster_takeoff', 'hud_btn_takeoff'),
+            ('btn_hud_cluster_land', 'hud_btn_land'),
+            ('btn_hud_load_task', 'hud_btn_load'),
+            ('btn_hud_cluster_start', 'hud_btn_start'),
+            ('btn_hud_cluster_stop', 'hud_btn_stop'),
+            ('btn_hud_nav_report', 'hud_btn_report'),
+        )
+        for attr, key in btn_map:
+            btn = getattr(self, attr, None)
+            if btn is not None:
+                btn.setText(tr(key, norm))
+
+        # 5. 左下/右下悬浮胶囊
+        if hasattr(self, 'btn_capsule_chrome'):
+            self.btn_capsule_chrome.setText(
+                tr('cap_controls_hide' if self.is_ui_chrome_visible() else 'cap_controls_show', norm)
+            )
+        if hasattr(self, 'btn_capsule_fullscreen'):
+            self.btn_capsule_fullscreen.setText(
+                tr('cap_fs_exit' if self.isFullScreen() else 'cap_fs_enter', norm)
+            )
+
+        # 6. 态势图工具栏与表格表头、弹性面板/Tab
+        if hasattr(self, 'table_manager') and hasattr(self.table_manager, 'refresh_table_header'):
+            self.table_manager.refresh_table_header()
+        if hasattr(self, 'usv_plot_window') and hasattr(self.usv_plot_window, 'apply_language'):
+            self.usv_plot_window.apply_language(norm)
+
+        panel_titles = {
+            'fleet': tr('panel_fleet', norm),
+            'feedback_table': tr('panel_table', norm),
+            'inspector': tr('panel_inspector', norm),
+        }
+        for pkey, title in panel_titles.items():
+            panel = getattr(self, 'elastic_panels', {}).get(pkey)
+            if panel is not None:
+                panel.setWindowTitle(title)
+                if hasattr(panel, 'title_label'):
+                    panel.title_label.setText(title)
+
+        if hasattr(self, 'right_tab_widget'):
+            tab_keys = (
+                (getattr(self, 'usv_info_panel', None), 'tab_details'),
+                (getattr(self, 'usv_navigation_panel', None), 'tab_nav'),
+                (getattr(self, 'mission_queue_widget', None), 'tab_queue'),
+                (getattr(self, 'choreographer_widget', None), 'tab_choreo'),
+                (getattr(self.ui, 'info_textEdit', None), 'tab_info'),
+                (getattr(self.ui, 'warning_textEdit', None), 'tab_warn'),
+            )
+            for widget, tkey in tab_keys:
+                if widget is not None:
+                    idx = self.right_tab_widget.indexOf(widget)
+                    if idx >= 0:
+                        self.right_tab_widget.setTabText(idx, tr(tkey, norm))
 
     def _on_elastic_panel_visibility_changed(self, panel_key: str, visible: bool):
         """同步 HUD 按钮与视图菜单的勾选状态"""
@@ -1886,9 +2587,15 @@ limitations under the License.
         n_cluster = len(self.list_manager.usv_cluster_list)
         n_departed = len(self.list_manager.usv_departed_list)
         if n_departed > 0:
-            self.btn_elastic_fleet.setText(f"☷ 集群({n_cluster}) / 离群({n_departed})")
+            self.btn_elastic_fleet.setText(t(
+                f"☷ 集群({n_cluster}) / 离群({n_departed})",
+                f"☷ Fleet({n_cluster}) / Dep({n_departed})",
+            ))
         else:
-            self.btn_elastic_fleet.setText(f"☷ 集群/离群列表 ({n_cluster})")
+            self.btn_elastic_fleet.setText(t(
+                f"☷ 集群/离群列表 ({n_cluster})",
+                f"☷ Fleet ({n_cluster})",
+            ))
 
     def _sync_hud_task_buttons(self):
         """同步 HUD 快捷集群任务按钮文本"""
@@ -1909,47 +2616,130 @@ limitations under the License.
         self.nav_feedback_layout = layout
         return widget
 
-    def _init_mission_dashboard(self, parent_layout):
-        """初始化紧凑型科幻任务仪表盘（嵌入主界面顶部 HUD 条）"""
-        self.mission_dashboard = QFrame()
-        self.mission_dashboard.setFixedHeight(38)
-        self.mission_dashboard.setMinimumWidth(300)
-        self.mission_dashboard.setObjectName("missionDashboard")
+    def _init_mission_dashboard(self, overlay_parent: QWidget):
+        """初始化半透明悬浮任务进度 HUD（叠加在图形窗口右上角，支持一键折叠）"""
+        self._mission_hud_host = overlay_parent
+        self._mission_hud_collapsed = False
 
-        db_layout = QHBoxLayout(self.mission_dashboard)
-        db_layout.setContentsMargins(8, 3, 8, 3)
-        db_layout.setSpacing(6)
+        self.mission_dashboard = QFrame(overlay_parent)
+        self.mission_dashboard.setObjectName("missionDashboard")
+        self.mission_dashboard.setAttribute(Qt.WA_StyledBackground, True)
+
+        root_layout = QVBoxLayout(self.mission_dashboard)
+        root_layout.setContentsMargins(10, 6, 10, 7)
+        root_layout.setSpacing(5)
+
+        # 第一行：MISSION 徽章 + 状态 + 百分比 + 折叠按钮
+        top_row = QHBoxLayout()
+        top_row.setContentsMargins(0, 0, 0, 0)
+        top_row.setSpacing(6)
 
         title_label = QLabel("MISSION")
         title_label.setObjectName("dbTitle")
-        db_layout.addWidget(title_label)
+        top_row.addWidget(title_label)
 
         self.mission_state_label = QLabel("IDLE")
         self.mission_state_label.setObjectName("dbState")
-        db_layout.addWidget(self.mission_state_label)
+        top_row.addWidget(self.mission_state_label)
 
-        self.mission_step_label = QLabel("STEP: 0/0")
-        self.mission_units_label = QLabel("UNITS: 0/0")
-        self.mission_time_label = QLabel("TIME: 0.0s")
-        for lbl in [self.mission_step_label, self.mission_units_label, self.mission_time_label]:
-            lbl.setObjectName("dbInfo")
-            db_layout.addWidget(lbl)
+        top_row.addStretch(1)
+
+        self.mission_percent_label = QLabel("0%")
+        self.mission_percent_label.setObjectName("dbPercent")
+        top_row.addWidget(self.mission_percent_label)
+
+        self.btn_mission_collapse = QPushButton("−")
+        self.btn_mission_collapse.setObjectName("dbCollapseBtn")
+        self.btn_mission_collapse.setFixedSize(18, 18)
+        self.btn_mission_collapse.setToolTip("折叠 / 展开任务进度悬浮卡片")
+        self.btn_mission_collapse.clicked.connect(self._toggle_mission_dashboard_collapse)
+        top_row.addWidget(self.btn_mission_collapse)
+        root_layout.addLayout(top_row)
+
+        # 展开区域容器（进度条 + 三列遥测指标）
+        self.mission_hud_body = QWidget(self.mission_dashboard)
+        self.mission_hud_body.setStyleSheet("background: transparent;")
+        body_layout = QVBoxLayout(self.mission_hud_body)
+        body_layout.setContentsMargins(0, 0, 0, 0)
+        body_layout.setSpacing(5)
 
         self.mission_progress_bar = QProgressBar()
         self.mission_progress_bar.setObjectName("dbProgress")
         self.mission_progress_bar.setValue(0)
-        self.mission_progress_bar.setFormat("%p%")
-        self.mission_progress_bar.setAlignment(Qt.AlignCenter)
-        self.mission_progress_bar.setFixedSize(96, 18)
-        db_layout.addWidget(self.mission_progress_bar)
+        self.mission_progress_bar.setTextVisible(False)
+        self.mission_progress_bar.setFixedHeight(8)
+        body_layout.addWidget(self.mission_progress_bar)
 
-        parent_layout.addWidget(self.mission_dashboard)
+        metrics_row = QHBoxLayout()
+        metrics_row.setContentsMargins(0, 0, 0, 0)
+        metrics_row.setSpacing(5)
+
+        self.mission_step_label = QLabel("STEP 0/0")
+        self.mission_units_label = QLabel("UNITS 0/0")
+        self.mission_time_label = QLabel("TIME 0.0s")
+        for lbl in (self.mission_step_label, self.mission_units_label, self.mission_time_label):
+            lbl.setObjectName("dbInfo")
+            lbl.setAlignment(Qt.AlignCenter)
+            metrics_row.addWidget(lbl, 1)
+        body_layout.addLayout(metrics_row)
+
+        root_layout.addWidget(self.mission_hud_body)
+
+        # 监听图形容器尺寸变化和 3D/2D 视图切换，自动贴合右上角
+        overlay_parent.installEventFilter(self)
+        if hasattr(overlay_parent, 'currentChanged'):
+            overlay_parent.currentChanged.connect(lambda _idx: self._reposition_mission_dashboard())
+
+        self.mission_dashboard.show()
+        self._reposition_mission_dashboard()
+
+    def _toggle_mission_dashboard_collapse(self):
+        """一键折叠/展开右上角悬浮任务进度卡片"""
+        self._mission_hud_collapsed = not self._mission_hud_collapsed
+        self.mission_hud_body.setVisible(not self._mission_hud_collapsed)
+        self.btn_mission_collapse.setText("+" if self._mission_hud_collapsed else "−")
+        self._reposition_mission_dashboard()
+        if hasattr(self, 'usv_plot_window') and self.usv_plot_window:
+            self.usv_plot_window.canvas_3d.update()
+
+    def _reposition_mission_dashboard(self):
+        """将悬浮任务进度 HUD 精准锚定在图形窗口右上角（2D 模式下自动避开工具栏）"""
+        if not hasattr(self, 'mission_dashboard') or not hasattr(self, '_mission_hud_host'):
+            return
+        host = self._mission_hud_host
+        w = host.width()
+        if w <= 0:
+            return
+        card_w = 210 if self._mission_hud_collapsed else 292
+        card_h = 32 if self._mission_hud_collapsed else 82
+        top_margin = 44 if (hasattr(host, 'currentIndex') and host.currentIndex() == 1) else 10
+        x = max(10, w - card_w - 14)
+        self.mission_dashboard.setGeometry(x, top_margin, card_w, card_h)
+        self.mission_dashboard.raise_()
+
+        # 通知图形窗口当前右上角悬浮卡片底边位置，供图例自动避让
+        if hasattr(self, 'usv_plot_window') and self.usv_plot_window is not None:
+            self.usv_plot_window.top_right_hud_bottom = top_margin + card_h + 8
+
+    def eventFilter(self, obj, event):
+        """监听图形窗口尺寸变化以实时同步右上角悬浮任务 HUD 与左上角控制胶囊位置"""
+        if (
+            hasattr(self, '_mission_hud_host')
+            and obj is self._mission_hud_host
+            and event.type() in (QEvent.Resize, QEvent.Show)
+        ):
+            self._reposition_mission_dashboard()
+            self._reposition_floating_chrome_capsule()
+        return super().eventFilter(obj, event)
 
     def _update_mission_dashboard(self, progress_info):
-        """更新任务仪表盘数据"""
-        # 1. 进度条
+        """更新右上角悬浮任务进度 HUD 数据"""
+        # 1. 进度条与百分比
         ack_rate = progress_info.get('ack_rate', 0.0)
-        self.mission_progress_bar.setValue(int(ack_rate * 100))
+        pct = max(0, min(100, int(ack_rate * 100)))
+        self.mission_progress_bar.setValue(pct)
+        if hasattr(self, 'mission_percent_label'):
+            self.mission_percent_label.setText(f"{pct}%")
         
         # 2. 文本信息
         current_step = progress_info.get('current_step', 0)
@@ -1959,22 +2749,25 @@ limitations under the License.
         elapsed_time = progress_info.get('elapsed_time', 0.0)
         state = progress_info.get('state', 'unknown')
         
-        self.mission_step_label.setText(f"STEP: {current_step}/{total_steps}")
-        self.mission_units_label.setText(f"UNITS: {acked_usvs}/{total_usvs}")
-        self.mission_time_label.setText(f"TIME: {elapsed_time:.1f}s")
+        self.mission_step_label.setText(f"STEP {current_step}/{total_steps}")
+        self.mission_units_label.setText(f"UNITS {acked_usvs}/{total_usvs}")
+        self.mission_time_label.setText(f"TIME {elapsed_time:.1f}s")
         
-        # 3. 状态与呼吸灯效果
+        # 3. 状态配色
         state_map = {'idle': 'IDLE', 'running': 'RUNNING', 'completed': 'COMPLETED', 'failed': 'FAILED'}
         state_text = state_map.get(state, state.upper())
         self.mission_state_label.setText(state_text)
         
         if state == 'running':
-             _cyan = '#00f2ff' if self._is_dark_theme() else '#0078d7'
-             self.mission_state_label.setStyleSheet(f"QLabel#dbState {{ color: {_cyan}; }}")
+            _cyan = '#00f2ff' if self._is_dark_theme() else '#0078d7'
+            self.mission_state_label.setStyleSheet(f"QLabel#dbState {{ color: {_cyan}; }}")
         elif state == 'completed':
-             self.mission_state_label.setStyleSheet("QLabel#dbState { color: #4caf50; }")
+            self.mission_state_label.setStyleSheet("QLabel#dbState { color: #4caf50; }")
         elif state == 'failed':
-             self.mission_state_label.setStyleSheet("QLabel#dbState { color: #f44336; }")
+            self.mission_state_label.setStyleSheet("QLabel#dbState { color: #f44336; }")
+        else:
+            _muted = '#8fb8d6' if self._is_dark_theme() else '#5a738e'
+            self.mission_state_label.setStyleSheet(f"QLabel#dbState {{ color: {_muted}; }}")
 
     def _init_navigation_feedback_table(self):
         """初始化导航反馈表格，采用科幻风格设计"""
@@ -2435,14 +3228,14 @@ limitations under the License.
     def launch_usv_fleet(self):
         """启动 USV 集群启动器对话框"""
         try:
-            # 查找工作空间路径
+            # 查找工作空间路径（兼容 install 与 --symlink-install 下的 src）
             current_file = os.path.abspath(__file__)
             search_path = current_file
             workspace_path = None
             
             for _ in range(10):
                 search_path = os.path.dirname(search_path)
-                if os.path.basename(search_path) == 'install':
+                if os.path.basename(search_path) in ('install', 'src'):
                     workspace_path = os.path.dirname(search_path)
                     break
             
@@ -2450,20 +3243,25 @@ limitations under the License.
                 workspace_path = os.path.expanduser('~/usv_workspace')
             
             # 打开 USV 集群启动器对话框（非模态）
-            # 如果已经打开，则激活窗口
+            # 如果已经打开，则显示并激活窗口
             if hasattr(self, '_usv_fleet_launcher') and self._usv_fleet_launcher is not None:
-                # 窗口已存在，激活并置顶
+                if self._usv_fleet_launcher.isMinimized():
+                    self._usv_fleet_launcher.showNormal()
+                else:
+                    self._usv_fleet_launcher.show()
                 self._usv_fleet_launcher.raise_()
                 self._usv_fleet_launcher.activateWindow()
             else:
-                # 创建新窗口（非模态）
-                self._usv_fleet_launcher = UsvFleetLauncher(self, workspace_path)
-                
-                # 应用当前主题
-                if hasattr(self, 'style_manager'):
-                     self._usv_fleet_launcher.set_theme(self.style_manager.current_theme)
-                     
-                self._usv_fleet_launcher.show()  # 使用 show() 而非 exec_()，允许同时操作主界面
+                # 创建新窗口（非模态），成功显示后再保存引用，避免异常留下无效实例
+                launcher = UsvFleetLauncher(self, workspace_path)
+                try:
+                    if hasattr(self, 'style_manager') and hasattr(launcher, 'set_theme'):
+                        launcher.set_theme(self.style_manager.current_theme)
+                    launcher.show()  # 使用 show() 而非 exec_()，允许同时操作主界面
+                    self._usv_fleet_launcher = launcher
+                except Exception:
+                    launcher.close()
+                    raise
             
         except Exception as e:
             self.ui_utils.append_info(f"❌ 打开 USV 集群启动器失败: {e}")
@@ -3673,6 +4471,10 @@ def main(argv=None):
     if not os.environ.get("QT_QPA_PLATFORM") and os.environ.get("WAYLAND_DISPLAY"):
         os.environ["QT_QPA_PLATFORM"] = "wayland"
     app = QApplication(sys.argv)
+    saved_lang = str(QSettings("USV_Team", "GroundStation").value("language", "zh") or "zh").lower()
+    init_title = tr("app_title", saved_lang)
+    app.setApplicationName(init_title)
+    app.setApplicationDisplayName(init_title)
     ros_signal = ROSSignal()
     main_window = MainWindow(ros_signal)
     
@@ -3838,8 +4640,9 @@ def main(argv=None):
     ros_thread = threading.Thread(target=lambda: rclpy.spin(node), daemon=True)
     ros_thread.start()
     
-    # 显示主窗口
+    # 先正常 show 完成 Wayland surface configure，再安全延迟铺满屏幕（避免 WSLg Weston xdg_surface error 4）
     main_window.show()
+    QTimer.singleShot(120, main_window.fit_to_screen_safely)
     
     try:
         exit_code = app.exec_()

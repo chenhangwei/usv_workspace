@@ -13,11 +13,12 @@ from PyQt5.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel,
                              QDoubleSpinBox, QCheckBox, QPushButton, QGroupBox)
 from PyQt5.QtCore import Qt
 from gs_gui.style_manager import is_dark_theme
+from gs_gui.i18n import t as _i18n_t
 
 class GeofenceDialog(QDialog):
     def __init__(self, parent=None, current_bounds=None, current_enabled=False):
         super().__init__(parent)
-        self.setWindowTitle("电子围栏设置")
+        self.setWindowTitle(_i18n_t("电子围栏设置", "Geofence Settings"))
         self.current_bounds = current_bounds or {'x_min': -50.0, 'x_max': 50.0, 'y_min': -50.0, 'y_max': 50.0}
         self.current_enabled = current_enabled
         self.resize(400, 300)
@@ -27,20 +28,23 @@ class GeofenceDialog(QDialog):
         layout = QVBoxLayout()
         
         # 说明
-        info_label = QLabel("设置矩形电子围栏。\n当USV超出此范围时，将自动切换到HOLD模式。")
+        info_label = QLabel(_i18n_t(
+            "设置矩形电子围栏。\n当USV超出此范围时，将自动切换到HOLD模式。",
+            "Configure rectangular geofence bounds.\nVehicles exceeding this boundary automatically switch to HOLD.",
+        ))
         info_label.setWordWrap(True)
         _info_color = '#AAAAAA' if is_dark_theme() else '#666666'
         info_label.setStyleSheet(f"color: {_info_color}; margin-bottom: 10px;")
         layout.addWidget(info_label)
 
         # 启用开关
-        self.enable_checkbox = QCheckBox("启用电子围栏监控")
+        self.enable_checkbox = QCheckBox(_i18n_t("启用电子围栏监控", "Enable Geofence Monitoring"))
         self.enable_checkbox.setChecked(self.current_enabled)
         self.enable_checkbox.setStyleSheet("font-weight: bold; font-size: 10pt;")
         layout.addWidget(self.enable_checkbox)
         
         # 边界设置
-        group_box = QGroupBox("矩形边界 (坐标系: Local Frame / 米)")
+        group_box = QGroupBox(_i18n_t("矩形边界 (坐标系: Local Frame / 米)", "Rectangular Bounds (Local Frame / m)"))
         grid = QVBoxLayout()
         
         # X Range
@@ -84,11 +88,11 @@ class GeofenceDialog(QDialog):
         
         # Buttons
         btn_layout = QHBoxLayout()
-        self.ok_btn = QPushButton("确定")
+        self.ok_btn = QPushButton(_i18n_t("确定", "OK"))
         self.ok_btn.clicked.connect(self.accept)
         _btn_bg = '#2D5887' if is_dark_theme() else '#0078d7'
         self.ok_btn.setStyleSheet(f"background-color: {_btn_bg}; color: white; padding: 6px;")
-        self.cancel_btn = QPushButton("取消")
+        self.cancel_btn = QPushButton(_i18n_t("取消", "Cancel"))
         self.cancel_btn.clicked.connect(self.reject)
         
         btn_layout.addWidget(self.cancel_btn)

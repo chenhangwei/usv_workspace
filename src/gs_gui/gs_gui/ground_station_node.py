@@ -1265,6 +1265,27 @@ class GroundStationNode(Node):
             return 6.0
         return 2.0
 
+    def get_vehicle_takeoff_z_tolerance(self, usv_id: str, req_z: float) -> float:
+        """
+        获取各 3D 机架起飞预高度到位容差（米），与机载 UsvControlPx4Node._takeoff_z_tolerance 保持一致：
+        - flying_sphere / vector_sphere: 0.50m
+        - bionic_dolphin: 0.80m
+        - bionic_airship: 1.80m
+        """
+        st = self.usv_states.get(usv_id, {}) or {}
+        vt = str(st.get('vehicle_type') or self._usv_vehicle_type.get(usv_id, '')).strip().lower()
+        tol_by_type = {
+            'bionic_airship': 1.80,
+            'airship': 1.80,
+            'bionic_dolphin': 0.80,
+            'dolphin': 0.80,
+            'flying_sphere': 0.50,
+            'vector_sphere': 0.50,
+            'sphere': 0.50,
+        }
+        base_tol = tol_by_type.get(vt, 0.50)
+        return max(0.25, min(base_tol, 0.35 * max(0.3, float(req_z))))
+
     def validate_3d_cluster_takeoff_ready(self, usv_ids=None) -> tuple:
         """
         检查参与路径程序/集群/编队的 3D 载体（飞行球、海豚、飞艇）是否已起飞到达设定预高度且未处于保护锁止：
@@ -1292,12 +1313,15 @@ class GroundStationNode(Node):
                 reasons.append(f"{uid}: 未解锁（Disarmed，需先解锁并起飞至预高度）")
                 continue
             req_z = self.get_vehicle_required_takeoff_z(uid)
-            tol_z = min(0.5, max(0.25, float(self._usv_reach_z.get(uid, 0.5)) * 0.5))
+            tol_z = self.get_vehicle_takeoff_z_tolerance(uid, req_z)
+            min_ok_z = max(0.35, req_z - tol_z)
             pos = st.get('position') or {}
             cur_z = float(pos.get('z', st.get('position_z', 0.0)) or 0.0)
-            # 若机载已汇报 takeoff_ready 且当前高度仍在预高度容差内，或实时高度 >= (req_z - tol_z)，视为已到位
-            if cur_z < (req_z - tol_z):
-                reasons.append(f"{uid}: 当前高度 Z={cur_z:.2f}m 未达到起飞预高度 {req_z:.2f}m（请先点击 Takeoff 起飞到位）")
+            if cur_z < min_ok_z:
+                reasons.append(
+                    f"{uid}: 当前高度 Z={cur_z:.2f}m < 就绪阈值 {min_ok_z:.2f}m "
+                    f"(预高度 {req_z:.2f}m ± {tol_z:.2f}m，请先点击 Takeoff 起飞到位)"
+                )
         return (len(reasons) == 0, reasons)
 
     def set_cluster_target_point_callback(self, msg):
@@ -1316,33 +1340,16 @@ class GroundStationNode(Node):
         else:
             # 如果传染模式关闭，清理所有传染相关状态
             if self._usv_led_modes:
-                # 恢复所有被传染USV的原始LED状态
-                for dst_id in list(self._usv_led_modes.keys()):
-                    mode, color = self._usv_led_modes[dst_id]
-                    if dst_id in self.usv_manager.led_pubs:
-                        if mode == 'color_select':
-                            cmd = f"color_select|{color[0]},{color[1]},{color[2]}"
-                        else:
-                            cmd = mode
-                        from std_msgs.msg import String
-                        msg = String()
-                        msg.data = cmd
-                        self.publish_queue.put((self.usv_manager.led_pubs[dst_id], msg))
-                # 清空传染状态字典
-                self._usv_led_modes.clear()
-                self._usv_infecting.clear()
-                self._usv_infection_sources.clear()
+                self.led_infection_handler._restore_led_modes(set())
 
     def _update_local_led_state(self, usv_id, command_str):
         """
-        根据发送的 LED 命令更新本地维护的状态
+        根据发送的 LED 命令更新本地维护的状态（支持旧管道协议与新 JSON 光场协议）
         """
         if not command_str.data:
             return
 
-        cmd_parts = command_str.data.split('|')
-        mode = cmd_parts[0].lower()
-        
+        raw = command_str.data.strip()
         cached = self._usv_current_led_state.get(
             usv_id, {'mode': 'color_switching', 'color': [255, 0, 0]})
 
@@ -1352,24 +1359,43 @@ class GroundStationNode(Node):
         }
         updated = False
 
-        if mode == 'color_select' and len(cmd_parts) > 1:
+        if raw.startswith('{'):
             try:
-                color_parts = [max(0, min(255, int(c.strip()))) for c in cmd_parts[1].split(',')]
-            except ValueError:
-                self.get_logger().warn(f"解析 {usv_id} 的颜色命令失败: {command_str.data}")
-                color_parts = None
+                payload = json.loads(raw)
+                eff = str(payload.get('effect') or payload.get('mode') or '').strip().lower()
+                if eff and eff != new_state['mode']:
+                    new_state['mode'] = eff
+                    updated = True
+                color_val = payload.get('color')
+                if isinstance(color_val, (list, tuple)) and len(color_val) >= 3:
+                    sanitized = [max(0, min(255, int(c))) for c in color_val[:3]]
+                    if sanitized != new_state['color']:
+                        new_state['color'] = sanitized
+                        updated = True
+            except (TypeError, ValueError, json.JSONDecodeError):
+                pass
+        else:
+            cmd_parts = raw.split('|')
+            mode = cmd_parts[0].lower()
 
-            if color_parts and len(color_parts) == 3:
-                if new_state['mode'] != 'color_select':
-                    new_state['mode'] = 'color_select'
+            if mode == 'color_select' and len(cmd_parts) > 1:
+                try:
+                    color_parts = [max(0, min(255, int(c.strip()))) for c in cmd_parts[1].split(',')]
+                except ValueError:
+                    self.get_logger().warn(f"解析 {usv_id} 的颜色命令失败: {command_str.data}")
+                    color_parts = None
+
+                if color_parts and len(color_parts) == 3:
+                    if new_state['mode'] != 'color_select':
+                        new_state['mode'] = 'color_select'
+                        updated = True
+                    if new_state['color'] != color_parts:
+                        new_state['color'] = color_parts
+                        updated = True
+            elif mode not in ('color_infect', 'clear_infect'):  # 传染模式不改变基础模式和颜色
+                if new_state['mode'] != mode:
+                    new_state['mode'] = mode
                     updated = True
-                if new_state['color'] != color_parts:
-                    new_state['color'] = color_parts
-                    updated = True
-        elif mode != 'color_infect':  # 传染模式不改变基础模式和颜色
-            if new_state['mode'] != mode:
-                new_state['mode'] = mode
-                updated = True
 
         self._usv_current_led_state[usv_id] = new_state
         if updated:
@@ -1991,21 +2017,7 @@ class GroundStationNode(Node):
             # 如果关闭传染模式，恢复所有被传染USV的原始LED状态
             if not self._led_infection_enabled and self._usv_led_modes:
                 self.get_logger().info("正在恢复所有被传染USV的原始LED状态...")
-                for dst_id in list(self._usv_led_modes.keys()):
-                    mode, color = self._usv_led_modes[dst_id]
-                    if dst_id in self.usv_manager.led_pubs:
-                        if mode == 'color_select':
-                            cmd = f"color_select|{color[0]},{color[1]},{color[2]}"
-                        else:
-                            cmd = mode
-                        from std_msgs.msg import String
-                        msg = String()
-                        msg.data = cmd
-                        self.publish_queue.put((self.usv_manager.led_pubs[dst_id], msg))
-                        self.get_logger().info(f"已恢复 {dst_id} 的LED状态: {cmd}")
-                # 清空传染状态
-                self._usv_led_modes.clear()
-                self._usv_infecting.clear()
+                self.led_infection_handler._restore_led_modes(set())
                 
         except Exception as e:
             self.get_logger().error(f"设置LED传染模式失败: {e}")

@@ -221,6 +221,7 @@ class UsvManager:
         self.set_usv_mode_pubs: Dict[str, Any] = self._mode_pubs
         self.set_usv_arming_pubs: Dict[str, Any] = self._arming_pubs
         self.led_pubs: Dict[str, Any] = {}
+        self._led_state_subs: Dict[str, Any] = {}
         self.sound_pubs: Dict[str, Any] = {}
         self.action_pubs: Dict[str, Any] = {}
         self.navigation_goal_pubs: Dict[str, Any] = {}
@@ -455,6 +456,18 @@ class UsvManager:
             Float32, f'{prefix}/set_velocity_switch_tolerance', self.qos_reliable
         )
 
+        # LED 光场控制发布器与状态回传订阅器 (RELIABLE QoS)
+        self.led_pubs[usv_id] = self.node.create_publisher(
+            String, f'{prefix}/gs_led_command', self.qos_reliable
+        )
+        if hasattr(self.node, 'handle_led_state_feedback'):
+            self._led_state_subs[usv_id] = self.node.create_subscription(
+                String,
+                f'{prefix}/led_state',
+                lambda msg, uid=usv_id: self.node.handle_led_state_feedback(uid, msg),
+                self.qos_reliable,
+            )
+
     def remove_usv_namespace(self, namespace: str):
         """
         移除 USV 命名空间
@@ -508,9 +521,12 @@ class UsvManager:
             self.velocity_max_angular_pubs,
             self.velocity_goal_tolerance_pubs,
             self.velocity_switch_tolerance_pubs,
+            self.led_pubs,
         ):
             if usv_id in pub_dict:
                 self.node.destroy_publisher(pub_dict.pop(usv_id))
+        if usv_id in self._led_state_subs:
+            self.node.destroy_subscription(self._led_state_subs.pop(usv_id))
         
         # 移除状态
         del self._usv_status[usv_id]

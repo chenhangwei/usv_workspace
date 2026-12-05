@@ -191,16 +191,41 @@ class UsvControlPx4Node(Node):
         }
         raw_takeoff_z = float(self.get_parameter('takeoff_altitude').value)
         raw_landing_z = float(self.get_parameter('landing_altitude').value)
-        self.takeoff_altitude = (
-            raw_takeoff_z if (math.isfinite(raw_takeoff_z) and raw_takeoff_z > 0.0)
-            else _default_takeoff_z_by_type[self.vehicle_type]
-        )
+        if math.isfinite(raw_takeoff_z) and raw_takeoff_z > 0.0:
+            self.takeoff_altitude = raw_takeoff_z
+        else:
+            base_takeoff_z = _default_takeoff_z_by_type[self.vehicle_type]
+            if self.vehicle_type == 'bionic_airship':
+                # 28m 巨型飞艇多机同场起飞待命自动按编号错开 10m 空层 (15m / 25m / 35m / 45m / 55m)
+                import re as _re
+                ns_raw = str(self.get_namespace() or '').strip('/')
+                m_idx = _re.search(r'(\d+)$', ns_raw)
+                veh_idx = int(m_idx.group(1)) if m_idx else 1
+                self.takeoff_altitude = base_takeoff_z + ((max(1, veh_idx) - 1) % 5) * 10.0
+            else:
+                self.takeoff_altitude = base_takeoff_z
         self.landing_altitude = (
             raw_landing_z if (math.isfinite(raw_landing_z) and raw_landing_z >= 0.0)
             else _default_landing_z_by_type[self.vehicle_type]
         )
         self.vertical_climb_speed = max(0.15, float(self.get_parameter('vertical_climb_speed').value))
         self.vertical_descent_speed = max(0.15, float(self.get_parameter('vertical_descent_speed').value))
+
+        # 28m 户外飞艇极省电两段式起降（STOL 短距低速垂直离地 + 螺旋气动爬降）与抗风盘旋参数
+        self.declare_parameter('airship_loiter_pattern', 'orbit')       # 'orbit' (O形) | 'figure8' (8字形)
+        self.declare_parameter('airship_loiter_radius', 35.0)           # 盘旋半径 (m，匹配真实偏航角速度规整盘旋)
+        self.declare_parameter('airship_loiter_speed', 5.0)             # 盘旋巡航空速 (~18 km/h 低油门节能待命)
+        self.declare_parameter('airship_stol_transition_z', 4.8)        # 垂直离地/螺旋气动爬降切换净空高度 (m)
+        self.declare_parameter('airship_vertical_climb_speed', 0.45)    # 极省电垂直离地速度 (m/s)
+        self.declare_parameter('airship_vertical_descent_speed', 0.35)  # 轻柔垂直落地速度 (m/s)
+
+        raw_loiter_pat = str(self.get_parameter('airship_loiter_pattern').value or 'orbit').strip().lower()
+        self.airship_loiter_pattern = raw_loiter_pat if raw_loiter_pat in ('orbit', 'figure8') else 'orbit'
+        self._airship_loiter_radius = max(10.0, float(self.get_parameter('airship_loiter_radius').value))
+        self._airship_loiter_speed = max(0.8, float(self.get_parameter('airship_loiter_speed').value))
+        self.airship_stol_transition_z = max(2.5, float(self.get_parameter('airship_stol_transition_z').value))
+        self.airship_vertical_climb_speed = max(0.15, float(self.get_parameter('airship_vertical_climb_speed').value))
+        self.airship_vertical_descent_speed = max(0.15, float(self.get_parameter('airship_vertical_descent_speed').value))
 
         # 非完整单向推进载体（无倒车，需防止近点打转）
         self.is_forward_only_vehicle = self.vehicle_type in ('bionic_airship', 'bionic_dolphin')
@@ -468,6 +493,12 @@ class UsvControlPx4Node(Node):
         self._rl_cmd_mono_time = 0.0
         self._integrated_yaw_ned = None        # 3D 载体 RL 角速度积分航向
         self._idle_hold_ned = None             # 空闲悬停锚点 [x, y, z, yaw_ned]
+        self._airship_loiter_center = None     # 飞艇盘旋中心 [x_ned, y_ned, z_ned]
+        self._airship_loiter_heading = 0.0     # 8字形盘旋主轴方向 (NED rad)
+        self._airship_fig8_lobe = 1            # 8字形当前叶 (+1 / -1)
+        self._airship_fig8_in_center = False   # 8字形中心穿越去抖标志
+        self._airship_takeoff_aero_phase = False   # 飞艇两段式起飞是否已进入水平螺旋气动爬升段
+        self._airship_land_vertical_phase = False  # 飞艇两段式降落是否已进入最终垂直落地段
 
         # 3D 垂直起飞/降落与降落锁桨保护状态
         self._flight_action = None             # None | 'takeoff' | 'land'
@@ -587,6 +618,7 @@ class UsvControlPx4Node(Node):
         if not now_armed or (now_armed and not prev_armed):
             self._idle_hold_ned = None
         if not now_armed:
+            self._airship_loiter_center = None
             if self.platform_mode == '3d':
                 self._takeoff_ready = False
             if self._flight_action == 'takeoff':
@@ -606,8 +638,25 @@ class UsvControlPx4Node(Node):
         return -(float(enu_z) - self.spawn_offset_z)
 
     def _takeoff_z_tolerance(self) -> float:
-        """起飞预高度到位容差（米）"""
-        return max(0.20, min(float(self.reach_z_threshold), 0.60))
+        """
+        按机架体型与垂向惯性分级的起飞预高度到位容差（米），与地面站门控保持同源一致：
+        - flying_sphere / vector_sphere (Ø1.8m, 默认2m): 0.50m
+        - bionic_dolphin (5.0m, 默认6m): 0.80m
+        - bionic_airship (28.0m, 默认15m): 1.80m
+        """
+        vt = str(getattr(self, 'vehicle_type', '') or '').strip().lower()
+        tol_by_type = {
+            'bionic_airship': 1.80,
+            'airship': 1.80,
+            'bionic_dolphin': 0.80,
+            'dolphin': 0.80,
+            'flying_sphere': 0.50,
+            'vector_sphere': 0.50,
+            'sphere': 0.50,
+        }
+        base_tol = tol_by_type.get(vt, 0.50)
+        req_z = max(0.3, float(getattr(self, 'takeoff_altitude', 2.0) or 2.0))
+        return max(0.25, min(base_tol, 0.35 * req_z))
 
     def _send_force_disarm_command(self, reason: str = ''):
         """向 PX4 立即发送强制上锁锁桨指令（用于到达降落高度后的电机保护锁止）"""
@@ -710,6 +759,8 @@ class UsvControlPx4Node(Node):
         self._flight_action = 'takeoff'
         self._takeoff_ramp_enu_z = None
         self._idle_hold_ned = None
+        self._airship_loiter_center = None
+        self._airship_takeoff_aero_phase = False
         self._ensure_offboard_if_armed()
         self.get_logger().info(f'🛫 开始垂直起飞：Z 爬升至设定预高度 {target_z:.2f}m')
         self._publish_flight_state()
@@ -777,6 +828,8 @@ class UsvControlPx4Node(Node):
         self._flight_target_enu_z = land_z
         self._flight_action = 'land'
         self._idle_hold_ned = None
+        self._airship_loiter_center = None
+        self._airship_land_vertical_phase = False
         self._ensure_offboard_if_armed()
         self.get_logger().info(f'🛬 开始垂直降落：Z 下降至设定降落高度 {land_z:.2f}m 后电机自动保护锁止')
         self._publish_flight_state()
@@ -900,15 +953,39 @@ class UsvControlPx4Node(Node):
                 self._protection_locked = True
                 self._takeoff_ready = False
                 self._idle_hold_ned = None
+                self._airship_loiter_center = None
+                self._airship_land_vertical_phase = False
                 self._send_force_disarm_command(f'到达降落高度 Z={cur_enu_z:.2f}m <= {land_z:.2f}m')
                 self._publish_flight_state()
                 return
 
+            # 28m 飞艇两段式极省电降落：
+            # 阶段 1 (Z > airship_stol_transition_z): 螺旋气动滑降（矢量推进器保持 0° 水平，靠 X 尾翼低头节能下降）
+            # 阶段 2 (Z <= airship_stol_transition_z): 锁存水平位置，以 0.35m/s 慢速轻柔垂直落地
+            if self.vehicle_type == 'bionic_airship':
+                if (not self._airship_land_vertical_phase) and (cur_enu_z > self.airship_stol_transition_z):
+                    ned_trans_z = self._enu_z_to_ned_z(self.airship_stol_transition_z)
+                    self._publish_airship_loiter_setpoint(
+                        [float(lock_x), float(lock_y), float(ned_trans_z)],
+                        target_ned_z=float(ned_trans_z),
+                    )
+                    return
+                if not self._airship_land_vertical_phase:
+                    self._airship_land_vertical_phase = True
+                    cur_yaw = float(self.current_position.heading) if math.isfinite(float(self.current_position.heading)) else lock_yaw
+                    self._flight_lock_ned_xy_yaw = [float(self.current_position.x), float(self.current_position.y), cur_yaw]
+                    lock_x, lock_y, lock_yaw = self._flight_lock_ned_xy_yaw
+                    self._land_ramp_enu_z = cur_enu_z
+                    self.get_logger().info(
+                        f'🛬 飞艇螺旋滑降抵达净空层 Z={cur_enu_z:.2f}m，转入慢速垂直落地 ({self.airship_vertical_descent_speed:.2f}m/s)'
+                    )
+
             # 平滑垂直下降：目标高度略低于 land_z (land_z - 0.10m) 以确保干净利落穿过阈值触发锁桨
             step_dt = 1.0 / max(1.0, float(self.publish_rate))
+            desc_spd = self.airship_vertical_descent_speed if self.vehicle_type == 'bionic_airship' else self.vertical_descent_speed
             if not hasattr(self, '_land_ramp_enu_z') or self._land_ramp_enu_z is None:
                 self._land_ramp_enu_z = cur_enu_z
-            self._land_ramp_enu_z = max(land_z - 0.10, self._land_ramp_enu_z - self.vertical_descent_speed * step_dt)
+            self._land_ramp_enu_z = max(land_z - 0.10, self._land_ramp_enu_z - desc_spd * step_dt)
             ned_target_z = self._enu_z_to_ned_z(self._land_ramp_enu_z)
 
             offboard_msg = OffboardControlMode()
@@ -945,23 +1022,58 @@ class UsvControlPx4Node(Node):
             if abs(cur_enu_z - target_z) <= tol:
                 self._flight_action = None
                 self._takeoff_ramp_enu_z = None
+                self._airship_takeoff_aero_phase = False
                 self._takeoff_ready = True
                 self._idle_hold_ned = [float(lock_x), float(lock_y), float(ned_final_z), float(lock_yaw)]
-                self.get_logger().info(
-                    f'✅ 起飞到位：当前 Z={cur_enu_z:.2f}m (目标预高度={target_z:.2f}m)，允许启动集群路径任务！'
-                )
+                if self.vehicle_type == 'bionic_airship':
+                    # 户外抗风：飞艇起飞到位后立即进入 O 形 / 8 字形定高盘旋待命，不再原地静止悬停
+                    self._airship_loiter_center = [float(lock_x), float(lock_y), float(ned_final_z)]
+                    self._airship_loiter_heading = float(lock_yaw)
+                    self.get_logger().info(
+                        f'✅ 飞艇起飞到位：Z={cur_enu_z:.2f}m (目标={target_z:.2f}m)，进入'
+                        f'{"8字形" if self.airship_loiter_pattern == "figure8" else "O形"}定高盘旋待命 '
+                        f'(R={self._airship_loiter_radius:.1f}m, V={self._airship_loiter_speed:.1f}m/s)！'
+                    )
+                else:
+                    self.get_logger().info(
+                        f'✅ 起飞到位：当前 Z={cur_enu_z:.2f}m (目标预高度={target_z:.2f}m)，允许启动集群路径任务！'
+                    )
                 self._publish_flight_state()
                 self._publish_idle_hold_setpoint()
                 return
 
-            # 平滑垂直爬升斜坡（与降落对称），避免一步阶跃大误差导致满推过冲震荡
+            # 28m 飞艇两段式极省电起飞：
+            # 阶段 1 (Z < airship_stol_transition_z): 0.45m/s 低速短距垂直离地脱离障碍区
+            # 阶段 2 (Z >= airship_stol_transition_z): 锁存进入水平矢量螺旋气动爬升（推进器 0° + X 尾翼抬头爬升至预高度）
+            if self.vehicle_type == 'bionic_airship' and target_z > (self.airship_stol_transition_z + 0.5):
+                if cur_enu_z >= self.airship_stol_transition_z:
+                    self._airship_takeoff_aero_phase = True
+                elif cur_enu_z < (self.airship_stol_transition_z - 1.5):
+                    # 仅在异常下掉超过 1.5m 时才回退垂向保护
+                    self._airship_takeoff_aero_phase = False
+                if self._airship_takeoff_aero_phase:
+                    if self._airship_loiter_center is None:
+                        self._airship_loiter_center = [float(lock_x), float(lock_y), float(ned_final_z)]
+                        self._airship_loiter_heading = float(lock_yaw)
+                        self.get_logger().info(
+                            f'🛫 飞艇离地净空 Z={cur_enu_z:.2f}m，切换水平螺旋气动爬升至 {target_z:.1f}m (极省电模式)'
+                        )
+                    self._publish_airship_loiter_setpoint(
+                        [float(lock_x), float(lock_y), float(ned_final_z)],
+                        target_ned_z=float(ned_final_z),
+                    )
+                    return
+
+            # 平滑垂直爬升斜坡（飞艇采用 0.45m/s 低速极省电离地）
             step_dt = 1.0 / max(1.0, float(self.publish_rate))
+            climb_spd = self.airship_vertical_climb_speed if self.vehicle_type == 'bionic_airship' else self.vertical_climb_speed
+            desc_spd = self.airship_vertical_descent_speed if self.vehicle_type == 'bionic_airship' else self.vertical_descent_speed
             if not hasattr(self, '_takeoff_ramp_enu_z') or self._takeoff_ramp_enu_z is None:
                 self._takeoff_ramp_enu_z = cur_enu_z
             if self._takeoff_ramp_enu_z < target_z:
-                self._takeoff_ramp_enu_z = min(target_z, self._takeoff_ramp_enu_z + self.vertical_climb_speed * step_dt)
+                self._takeoff_ramp_enu_z = min(target_z, self._takeoff_ramp_enu_z + climb_spd * step_dt)
             else:
-                self._takeoff_ramp_enu_z = max(target_z, self._takeoff_ramp_enu_z - self.vertical_descent_speed * step_dt)
+                self._takeoff_ramp_enu_z = max(target_z, self._takeoff_ramp_enu_z - desc_spd * step_dt)
             ned_ramp_z = self._enu_z_to_ned_z(self._takeoff_ramp_enu_z)
 
             offboard_msg = OffboardControlMode()
@@ -1035,6 +1147,7 @@ class UsvControlPx4Node(Node):
         self.target_position = msg
         self.target_active = True
         self._idle_hold_ned = None
+        self._airship_loiter_center = None
         if self.current_goal_id is None:
             self.current_goal_id = 1
             self.goal_start_time = self.get_clock().now()
@@ -1090,6 +1203,7 @@ class UsvControlPx4Node(Node):
         self.target_active = True
         self._is_continuous_follow = is_continuous_follow
         self._idle_hold_ned = None
+        self._airship_loiter_center = None
         
         # 记录目标信息
         self.current_goal_id = msg.goal_id
@@ -1154,6 +1268,21 @@ class UsvControlPx4Node(Node):
 
         # 检查是否到达目标（编队持续跟随模式下不自动终结目标，由 formation_follower_node 持续驱动）
         if not getattr(self, '_is_continuous_follow', False) and self._is_target_reached():
+            if self.vehicle_type == 'bionic_airship' and self.target_position is not None:
+                tp = self.target_position.pose.position
+                if self.coordinate_system == 'NED':
+                    lx = float(tp.x) - self.spawn_offset_y
+                    ly = float(tp.y) - self.spawn_offset_x
+                    lz = float(tp.z) + self.spawn_offset_z
+                else:
+                    lx = float(tp.y) - self.spawn_offset_y
+                    ly = float(tp.x) - self.spawn_offset_x
+                    lz = -(float(tp.z) - self.spawn_offset_z)
+                self._airship_loiter_center = [lx, ly, lz]
+                self.get_logger().info(
+                    f'🌀 飞艇到达目标，进入 O 形定高盘旋待命 (R={self._airship_loiter_radius:.1f}m, '
+                    f'V={self._airship_loiter_speed:.1f}m/s, Z={-lz + self.spawn_offset_z:.1f}m)'
+                )
             self._send_nav_result(True, '到达目标')
             self.target_active = False
             self.current_goal_id = None
@@ -1416,10 +1545,85 @@ class UsvControlPx4Node(Node):
         if msg.data:
             self.target_position = None
             self.avoidance_position = None
+            self._airship_loiter_center = None
             self.target_active = False
             self._idle_hold_ned = None
             self._set_barrel_rolling_state(False, 0)
             self.get_logger().info('🗑️ 目标点已清除')
+
+    def _publish_airship_loiter_setpoint(self, center_ned, target_ned_z=None, pattern=None):
+        """
+        户外抗风飞艇盘旋导引（支持 'orbit' O形 与 'figure8' 8字形）：
+        - 以速度模式维持巡航空速（触发 PX4 水平高效推进 + X 尾翼俯仰节能升降，禁止推进器直推升降）
+        - 通过切向矢量场稳住盘旋中心位置，并通过 vz_ned 闭环实现螺旋爬升 / 螺旋滑降 / 定高待命
+        """
+        if self.current_position is None or not bool(self.current_position.xy_valid):
+            return
+        cur_x = float(self.current_position.x)
+        cur_y = float(self.current_position.y)
+        cur_z = float(self.current_position.z) if bool(self.current_position.z_valid) else 0.0
+        cur_yaw = float(self.current_position.heading) if math.isfinite(float(self.current_position.heading)) else 0.0
+        now_us = int(self.get_clock().now().nanoseconds / 1000)
+
+        cx_base, cy_base, cz_base = float(center_ned[0]), float(center_ned[1]), float(center_ned[2])
+        cz_goal = cz_base if target_ned_z is None else float(target_ned_z)
+        r_des = max(10.0, float(self._airship_loiter_radius))
+        v_loiter = max(0.8, float(self._airship_loiter_speed))
+        pat = (pattern or self.airship_loiter_pattern or 'orbit').lower()
+
+        if pat == 'figure8':
+            # 8 字形：沿主轴 _airship_loiter_heading 两侧布置两个相切圆环，穿越中心区域时平滑交替绕行
+            axis = float(getattr(self, '_airship_loiter_heading', 0.0))
+            dist_center = math.hypot(cur_x - cx_base, cur_y - cy_base)
+            if dist_center < 0.55 * r_des:
+                if not self._airship_fig8_in_center:
+                    self._airship_fig8_in_center = True
+                    self._airship_fig8_lobe = -self._airship_fig8_lobe
+            elif dist_center > 0.85 * r_des:
+                self._airship_fig8_in_center = False
+
+            lobe = float(self._airship_fig8_lobe)
+            cx_l = cx_base + lobe * r_des * math.cos(axis)
+            cy_l = cy_base + lobe * r_des * math.sin(axis)
+            spin_dir = 1.0 if lobe > 0 else -1.0  # +1 顺时针, -1 逆时针
+        else:
+            cx_l, cy_l = cx_base, cy_base
+            spin_dir = 1.0  # O 形顺时针盘旋
+
+        dx_l = cur_x - cx_l
+        dy_l = cur_y - cy_l
+        r_cur = math.hypot(dx_l, dy_l)
+        theta = math.atan2(dy_l, dx_l) if r_cur > 1.0 else cur_yaw
+        # 切向收敛矢量场：圆外向内收、圆内向外扩、圆上沿切线
+        yaw_des = theta + spin_dir * (math.pi * 0.5 + math.atan2(r_cur - r_des, r_des))
+        yaw_err = (yaw_des - cur_yaw + math.pi) % (2.0 * math.pi) - math.pi
+        yawspeed_cmd = max(-0.38, min(0.38, 0.70 * yaw_err))
+        vz_ned_cmd = max(-0.55, min(0.55, 0.45 * (cz_goal - cur_z)))
+
+        offboard_msg = OffboardControlMode()
+        offboard_msg.position = False
+        offboard_msg.velocity = True
+        offboard_msg.acceleration = False
+        offboard_msg.attitude = False
+        offboard_msg.body_rate = False
+        offboard_msg.timestamp = now_us
+        self.offboard_mode_pub.publish(offboard_msg)
+
+        sp = TrajectorySetpoint()
+        sp.position[0] = float('nan')
+        sp.position[1] = float('nan')
+        sp.position[2] = float('nan')
+        # 沿期望航迹方向输出巡航速度矢量（兼顾户外侧风抗漂移）
+        sp.velocity[0] = float(v_loiter * math.cos(yaw_des))
+        sp.velocity[1] = float(v_loiter * math.sin(yaw_des))
+        sp.velocity[2] = float(vz_ned_cmd)
+        sp.acceleration[0] = float('nan')
+        sp.acceleration[1] = float('nan')
+        sp.acceleration[2] = float('nan')
+        sp.yaw = float('nan')
+        sp.yawspeed = float(yawspeed_cmd)
+        sp.timestamp = now_us
+        self.setpoint_pub.publish(sp)
 
     def _publish_idle_hold_setpoint(self):
         """
@@ -1445,6 +1649,11 @@ class UsvControlPx4Node(Node):
 
         now_us = int(self.get_clock().now().nanoseconds / 1000)
         is_2d_rover = (self.vehicle_type in ('usv', 'usv_diff')) or (self.platform_mode == '2d')
+
+        # 仿生飞艇起飞到位或到达目标点后：采用 O 形 / 8 字形抗风定高盘旋待命
+        if is_armed and self.vehicle_type == 'bionic_airship' and self._airship_loiter_center is not None:
+            self._publish_airship_loiter_setpoint(self._airship_loiter_center)
+            return
 
         # 3D 载体已解锁刚进入空闲时：若仍在前向滑行（> 0.18 m/s）且尚未锁存静止锚点，
         # 使用零水平速度 + 当前高度保持平滑刹停，等速度自然衰减到 <= 0.18 m/s 再锁定实时悬停坐标！
@@ -1577,9 +1786,12 @@ class UsvControlPx4Node(Node):
             )
 
             # 仅做机架物理动作极值边界安全钳位，保留机载 RL 策略对速度/转向/避让制动的原生控制权
+            # 28m 户外高速飞艇 (60 km/h = 16.67 m/s) 放开执行层上限，避免把高速 RL 指令截断回 2.5 m/s / 0.40 rad/s
             if self.platform_mode == '3d' and is_rl_3d:
-                v_fwd = max(float(self._airframe_spec.v_min), min(float(self._airframe_spec.v_max), v_fwd))
-                omega_enu = max(-float(self._airframe_spec.omega_max), min(float(self._airframe_spec.omega_max), omega_enu))
+                v_max_exec = 22.0 if self.vehicle_type == 'bionic_airship' else float(self._airframe_spec.v_max)
+                w_max_exec = 0.85 if self.vehicle_type == 'bionic_airship' else float(self._airframe_spec.omega_max)
+                v_fwd = max(float(self._airframe_spec.v_min), min(v_max_exec, v_fwd))
+                omega_enu = max(-w_max_exec, min(w_max_exec, omega_enu))
 
             yawspeed_ned = -omega_enu                            # FRD/NED 右转为正
 
@@ -1596,15 +1808,16 @@ class UsvControlPx4Node(Node):
             # - 若为旧 2D 模型兼容模式，回退为目标高度 P 跟踪；2D 差速船 vd=0
             vd = 0.0
             if self.platform_mode == '3d':
+                vz_cap = max(float(self.rl_z_max_vel), 3.0) if self.vehicle_type == 'bionic_airship' else float(self.rl_z_max_vel)
                 if is_rl_3d:
                     vz_enu = float(self._rl_cmd_msg.twist.linear.z)
                     if math.isfinite(vz_enu):
-                        vz_enu = max(-self.rl_z_max_vel, min(self.rl_z_max_vel, vz_enu))
+                        vz_enu = max(-vz_cap, min(vz_cap, vz_enu))
                         vd = -vz_enu
                 else:
                     _, z_err = self._calculate_xy_distance_and_z_error()
                     if z_err is not None and math.isfinite(float(z_err)):
-                        vd = max(-self.rl_z_max_vel, min(self.rl_z_max_vel, self.rl_z_kp * float(z_err)))
+                        vd = max(-vz_cap, min(vz_cap, self.rl_z_kp * float(z_err)))
 
             now_us = int(self.get_clock().now().nanoseconds / 1000)
             offboard_msg = OffboardControlMode()

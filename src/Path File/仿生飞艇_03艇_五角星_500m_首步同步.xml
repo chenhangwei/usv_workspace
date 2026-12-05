@@ -1,0 +1,243 @@
+<?xml version="1.0" encoding="utf-8"?>
+<cluster type="formation">
+  <step number="1" nav_mode="sync" sync_timeout="240.0" arrival_quality="0.8">
+    <usvs>
+      <usv led="0">
+        <usv_id>usv_01</usv_id>
+        <position>
+          <x>-146.250</x>
+          <y>-202.250</y>
+          <z>15.000</z>
+        </position>
+        <yaw mode="auto" />
+        <velocity>
+          <value>16.670</value>
+        </velocity>
+      </usv>
+      <usv led="0">
+        <usv_id>usv_02</usv_id>
+        <position>
+          <x>147.167</x>
+          <y>-201.582</y>
+          <z>25.000</z>
+        </position>
+        <yaw mode="auto" />
+        <velocity>
+          <value>16.670</value>
+        </velocity>
+      </usv>
+      <usv led="0">
+        <usv_id>usv_03</usv_id>
+        <position>
+          <x>237.207</x>
+          <y>77.668</y>
+          <z>35.000</z>
+        </position>
+        <yaw mode="auto" />
+        <velocity>
+          <value>16.670</value>
+        </velocity>
+      </usv>
+    </usvs>
+  </step>
+  <step number="2" nav_mode="async">
+    <usvs>
+      <usv led="0">
+        <usv_id>usv_01</usv_id>
+        <position>
+          <x>237.750</x>
+          <y>77.250</y>
+          <z>15.000</z>
+        </position>
+        <yaw mode="auto" />
+        <velocity>
+          <value>16.670</value>
+        </velocity>
+      </usv>
+      <usv led="0">
+        <usv_id>usv_02</usv_id>
+        <position>
+          <x>0.000</x>
+          <y>250.000</y>
+          <z>25.000</z>
+        </position>
+        <yaw mode="auto" />
+        <velocity>
+          <value>16.670</value>
+        </velocity>
+      </usv>
+      <usv led="0">
+        <usv_id>usv_03</usv_id>
+        <position>
+          <x>-237.750</x>
+          <y>77.250</y>
+          <z>35.000</z>
+        </position>
+        <yaw mode="auto" />
+        <velocity>
+          <value>16.670</value>
+        </velocity>
+      </usv>
+    </usvs>
+  </step>
+  <step number="3" nav_mode="async">
+    <usvs>
+      <usv led="0">
+        <usv_id>usv_01</usv_id>
+        <position>
+          <x>-237.750</x>
+          <y>77.250</y>
+          <z>15.000</z>
+        </position>
+        <yaw mode="auto" />
+        <velocity>
+          <value>16.670</value>
+        </velocity>
+      </usv>
+      <usv led="0">
+        <usv_id>usv_02</usv_id>
+        <position>
+          <x>-146.958</x>
+          <y>-202.250</y>
+          <z>25.000</z>
+        </position>
+        <yaw mode="auto" />
+        <velocity>
+          <value>16.670</value>
+        </velocity>
+      </usv>
+      <usv led="0">
+        <usv_id>usv_03</usv_id>
+        <position>
+          <x>146.958</x>
+          <y>-202.250</y>
+          <z>35.000</z>
+        </position>
+        <yaw mode="auto" />
+        <velocity>
+          <value>16.670</value>
+        </velocity>
+      </usv>
+    </usvs>
+  </step>
+  <step number="4" nav_mode="async">
+    <usvs>
+      <usv led="0">
+        <usv_id>usv_01</usv_id>
+        <position>
+          <x>146.958</x>
+          <y>-202.250</y>
+          <z>15.000</z>
+        </position>
+        <yaw mode="auto" />
+        <velocity>
+          <value>16.670</value>
+        </velocity>
+      </usv>
+      <usv led="0">
+        <usv_id>usv_02</usv_id>
+        <position>
+          <x>237.750</x>
+          <y>77.250</y>
+          <z>25.000</z>
+        </position>
+        <yaw mode="auto" />
+        <velocity>
+          <value>16.670</value>
+        </velocity>
+      </usv>
+      <usv led="0">
+        <usv_id>usv_03</usv_id>
+        <position>
+          <x>0.000</x>
+          <y>250.000</y>
+          <z>35.000</z>
+        </position>
+        <yaw mode="auto" />
+        <velocity>
+          <value>16.670</value>
+        </velocity>
+      </usv>
+    </usvs>
+  </step>
+  <step number="5" nav_mode="async">
+    <usvs>
+      <usv led="0">
+        <usv_id>usv_01</usv_id>
+        <position>
+          <x>0.000</x>
+          <y>250.000</y>
+          <z>15.000</z>
+        </position>
+        <yaw mode="auto" />
+        <velocity>
+          <value>16.670</value>
+        </velocity>
+      </usv>
+      <usv led="0">
+        <usv_id>usv_02</usv_id>
+        <position>
+          <x>-237.750</x>
+          <y>77.250</y>
+          <z>25.000</z>
+        </position>
+        <yaw mode="auto" />
+        <velocity>
+          <value>16.670</value>
+        </velocity>
+      </usv>
+      <usv led="0">
+        <usv_id>usv_03</usv_id>
+        <position>
+          <x>-146.958</x>
+          <y>-202.250</y>
+          <z>35.000</z>
+        </position>
+        <yaw mode="auto" />
+        <velocity>
+          <value>16.670</value>
+        </velocity>
+      </usv>
+    </usvs>
+  </step>
+  <step number="6" nav_mode="async">
+    <usvs>
+      <usv led="0">
+        <usv_id>usv_01</usv_id>
+        <position>
+          <x>-147.167</x>
+          <y>-201.582</y>
+          <z>15.000</z>
+        </position>
+        <yaw mode="auto" />
+        <velocity>
+          <value>16.670</value>
+        </velocity>
+      </usv>
+      <usv led="0">
+        <usv_id>usv_02</usv_id>
+        <position>
+          <x>146.250</x>
+          <y>-202.250</y>
+          <z>25.000</z>
+        </position>
+        <yaw mode="auto" />
+        <velocity>
+          <value>16.670</value>
+        </velocity>
+      </usv>
+      <usv led="0">
+        <usv_id>usv_03</usv_id>
+        <position>
+          <x>237.542</x>
+          <y>76.582</y>
+          <z>35.000</z>
+        </position>
+        <yaw mode="auto" />
+        <velocity>
+          <value>16.670</value>
+        </velocity>
+      </usv>
+    </usvs>
+  </step>
+</cluster>

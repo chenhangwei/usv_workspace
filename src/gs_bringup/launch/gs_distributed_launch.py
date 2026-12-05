@@ -36,8 +36,9 @@ from launch.substitutions import (
 )
 from launch_ros.actions import Node
 from launch_ros.substitutions import FindPackageShare
-import yaml
 import os
+import shlex
+import yaml
 
 
 def load_fleet_config(config_file):
@@ -59,12 +60,14 @@ def load_fleet_config(config_file):
         return None
 
 
-def create_ssh_launch_command(usv_config):
+def create_ssh_launch_command(usv_config, ros_domain_id=0, ssh_timeout=10):
     """
     创建通过 SSH 远程启动 USV 节点的命令
     
     Args:
         usv_config: 单个 USV 的配置字典
+        ros_domain_id: 远端 ROS_DOMAIN_ID
+        ssh_timeout: SSH 连接超时（秒）
         
     Returns:
         list: SSH 命令参数列表
@@ -74,65 +77,69 @@ def create_ssh_launch_command(usv_config):
     workspace = usv_config['workspace']
     namespace = usv_config['namespace']
     fcu_url = str(usv_config.get('fcu_url', '') or '')
-    platform_mode = str(usv_config.get('platform_mode', '3d')).strip().lower() or '3d'
+    vehicle_type = str(usv_config.get('vehicle_type', 'flying_sphere')).strip().lower() or 'flying_sphere'
+    default_platform = '2d' if vehicle_type in ('usv_diff', 'usv') else '3d'
+    platform_mode = str(usv_config.get('platform_mode', default_platform)).strip().lower() or default_platform
+    default_nav = 'rl' if vehicle_type in ('usv_diff', 'usv') else 'position'
+    nav_mode = str(usv_config.get('nav_mode', default_nav)).strip().lower() or default_nav
+    rl_model = str(usv_config.get('rl_policy_model', '') or '').strip()
+
+    launch_args = [
+        f"namespace:={namespace}",
+        f"platform_mode:={platform_mode}",
+        f"vehicle_type:={vehicle_type}",
+        f"nav_mode:={nav_mode}",
+        f"rl_policy_enabled:={'true' if nav_mode == 'rl' else 'false'}",
+    ]
+    if 'reach_xy_threshold' in usv_config and usv_config['reach_xy_threshold'] is not None:
+        launch_args.append(f"reach_xy_threshold:={usv_config['reach_xy_threshold']}")
+    if 'reach_z_threshold' in usv_config and usv_config['reach_z_threshold'] is not None:
+        launch_args.append(f"reach_z_threshold:={usv_config['reach_z_threshold']}")
+    if 'default_altitude' in usv_config and usv_config['default_altitude'] is not None:
+        launch_args.append(f"takeoff_altitude:={usv_config['default_altitude']}")
+    if 'landing_altitude' in usv_config and usv_config['landing_altitude'] is not None:
+        launch_args.append(f"landing_altitude:={usv_config['landing_altitude']}")
+    if rl_model:
+        launch_args.append(f"rl_policy_model:={rl_model}")
 
     # 从 fcu_url 推导串口参数（仅支持 serial:///dev/xxx:baudrate 形式；否则保持 usv_launch.py 默认值）
-    use_ethernet_arg = None
-    serial_port_arg = None
-    baudrate_arg = None
     if fcu_url.startswith('serial://'):
         try:
-            # serial:///dev/ttyACM0:921600
             raw = fcu_url[len('serial://'):]
             if raw.startswith('/'):
-                raw = raw[1:]  # 去掉多余的一个 '/'
-            # raw 现在形如 '/dev/ttyACM0:921600' 或 'dev/ttyACM0:921600'
+                raw = raw[1:]
             if ':' in raw:
                 port, baud = raw.rsplit(':', 1)
                 if not port.startswith('/'):
                     port = '/' + port
-                serial_port_arg = port
-                baudrate_arg = baud
-                use_ethernet_arg = 'false'
+                launch_args.extend([
+                    "use_ethernet:=false",
+                    f"serial_port:={port}",
+                    f"baudrate:={baud}",
+                ])
         except Exception:
             pass
-    
-    # 构造远程执行的命令
-    # 1. Source ROS 2 环境
-    # 2. Source 工作空间
-    # 3. 启动 USV launch 文件
-    # 注意：使用 'source /opt/ros/*/setup.bash' 或直接指定 ROS 版本
-    # 这里使用通配符自动匹配安装的 ROS 版本
-    remote_cmd = (
-        f"bash -c '"
-        f"source /opt/ros/*/setup.bash 2>/dev/null || source /opt/ros/jazzy/setup.bash; "
-        f"source {workspace}/install/setup.bash; "
-        f"ros2 launch usv_bringup usv_launch.py "
-        f"namespace:={namespace} "
-        f"platform_mode:={platform_mode}"
+
+    domain_id = int(usv_config.get('ros_domain_id', ros_domain_id))
+    args_str = ' '.join(shlex.quote(arg) for arg in launch_args)
+    ws_q = shlex.quote(workspace)
+
+    remote_script = (
+        f"export ROS_DOMAIN_ID={domain_id}; "
+        f"source /opt/ros/jazzy/setup.bash 2>/dev/null || source /opt/ros/*/setup.bash; "
+        f"source {ws_q}/install/setup.bash; "
+        f"exec ros2 launch usv_bringup usv_launch.py {args_str}"
     )
 
-    if use_ethernet_arg is not None:
-        remote_cmd += f" use_ethernet:={use_ethernet_arg}"
-    if serial_port_arg is not None:
-        remote_cmd += f" serial_port:={serial_port_arg}"
-    if baudrate_arg is not None:
-        remote_cmd += f" baudrate:={baudrate_arg}"
-    
-    # 关闭引号
-    remote_cmd += "'"
-    
-    # SSH 命令格式
-    # -o StrictHostKeyChecking=no: 跳过主机密钥检查
-    # -o ConnectTimeout=10: 连接超时
-    # -t: 强制分配伪终端（某些程序需要）
     ssh_cmd = [
         'ssh',
         '-o', 'StrictHostKeyChecking=no',
-        '-o', 'ConnectTimeout=10',
-        '-t',
+        '-o', 'BatchMode=yes',
+        '-o', f'ConnectTimeout={int(ssh_timeout)}',
+        '-o', 'ServerAliveInterval=5',
+        '-o', 'ServerAliveCountMax=2',
         f'{username}@{hostname}',
-        remote_cmd
+        'bash', '-lc', remote_script,
     ]
     
     return ssh_cmd
@@ -216,11 +223,13 @@ def generate_launch_description():
     
     if fleet_config is None:
         print("警告：未找到集群配置文件，将仅启动地面站")
-        usv_list = []
+        usv_list = {}
         launch_options = {}
+        network_config = {}
     else:
         usv_list = fleet_config.get('usv_fleet', {})
-        launch_options = fleet_config.get('launch_options', {})
+        launch_options = fleet_config.get('launch_options', {}) or {}
+        network_config = fleet_config.get('network', {}) or {}
     
     # =============================================================================
     # 远程 USV 启动进程
@@ -229,6 +238,8 @@ def generate_launch_description():
     usv_processes = []
     launch_delay = launch_options.get('launch_delay', 2.0)
     show_remote_output = launch_options.get('show_remote_output', True)
+    ssh_timeout = launch_options.get('ssh_timeout', 10.0)
+    ros_domain_id = network_config.get('ros_domain_id', 0)
     
     current_delay = 0.0  # 累计延迟时间
     
@@ -239,7 +250,11 @@ def generate_launch_description():
             continue
         
         # 创建 SSH 启动命令
-        ssh_cmd = create_ssh_launch_command(usv_config)
+        ssh_cmd = create_ssh_launch_command(
+            usv_config,
+            ros_domain_id=ros_domain_id,
+            ssh_timeout=ssh_timeout,
+        )
         
         # 创建远程启动进程
         base_process = ExecuteProcess(
@@ -248,7 +263,7 @@ def generate_launch_description():
             output='screen' if show_remote_output else 'log',
             shell=False,
             # 进程描述（用于日志）
-            additional_env={'ROS_DOMAIN_ID': str(launch_options.get('ros_domain_id', 0))},
+            additional_env={'ROS_DOMAIN_ID': str(ros_domain_id)},
         )
         
         # 注册进程启动事件（注意：必须在 TimerAction 包装前注册）

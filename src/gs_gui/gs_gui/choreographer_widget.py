@@ -25,9 +25,11 @@ from PyQt5.QtGui import QFont, QTextCharFormat, QSyntaxHighlighter
 
 from gs_gui.choreographer import (
     Choreographer, ChoreographyPlan, SegmentPlan,
+    build_heterogeneous_showcase_plan,
     parse_plan_json, plan_to_steps, steps_to_xml, save_xml, SYSTEM_PROMPT,
 )
 from gs_gui.shape_library import SHAPE_REGISTRY, FORMATION_REGISTRY
+from gs_gui.show_safety_auditor import audit_xml_show
 
 logger = logging.getLogger(__name__)
 
@@ -201,6 +203,19 @@ class ChoreographerWidget(QWidget):
         self.generate_btn.setMinimumHeight(32)
         self.generate_btn.clicked.connect(self._on_generate)
         btn_layout.addWidget(self.generate_btn)
+
+        self.showcase_btn = QPushButton("✨ 四幕海空大秀")
+        self.showcase_btn.setMinimumHeight(32)
+        self.showcase_btn.setToolTip("一键生成四幕海空异构立体声光电示范剧目（无需LLM）")
+        self.showcase_btn.clicked.connect(self._on_generate_showcase)
+        btn_layout.addWidget(self.showcase_btn)
+
+        self.audit_btn = QPushButton("🛡️ 安全体检")
+        self.audit_btn.setMinimumHeight(32)
+        self.audit_btn.setEnabled(False)
+        self.audit_btn.setToolTip("对当前 XML 执行 3D 碰撞包络、翻滚门控与 LED 协议体检")
+        self.audit_btn.clicked.connect(self._on_audit_current_xml)
+        btn_layout.addWidget(self.audit_btn)
 
         self.stop_btn = QPushButton("⏹ 停止")
         self.stop_btn.setMaximumWidth(70)
@@ -382,13 +397,60 @@ class ChoreographerWidget(QWidget):
         self._reset_ui_state()
 
     def _on_generate_finished(self, xml_str: str):
-        """生成完成回调。"""
+        """生成完成回调（自动执行离线安全体检）。"""
         self.xml_preview.setPlainText(xml_str)
         self._log(f"生成完成! XML 共 {len(xml_str)} 字符")
         self._reset_ui_state()
         self.save_btn.setEnabled(True)
         self.load_btn.setEnabled(True)
         self.add_to_queue_btn.setEnabled(True)
+        self.audit_btn.setEnabled(True)
+        self._on_audit_current_xml(silent=True)
+
+    def _on_generate_showcase(self):
+        """一键生成四幕《海空极光交响》异构示范剧目。"""
+        try:
+            usv_ids = [s.strip() for s in self.usv_edit.text().split(",") if s.strip()]
+            plan = build_heterogeneous_showcase_plan(usv_ids=usv_ids or None)
+            if self.choreographer is None:
+                self._init_choreographer()
+            xml_str = self.choreographer.generate_from_plan(plan)
+            import json
+            self.plan_preview.setPlainText(json.dumps(
+                {
+                    "title": plan.title,
+                    "usv_ids": plan.usv_ids,
+                    "segments": [
+                        {"type": s.type, "shape": s.shape, "led": s.led, "description": s.description}
+                        for s in plan.segments
+                    ],
+                },
+                ensure_ascii=False,
+                indent=2,
+            ))
+            self._on_generate_finished(xml_str)
+        except Exception as e:
+            self._on_generate_error(str(e))
+
+    def _on_audit_current_xml(self, silent: bool = False):
+        """对当前 XML 执行离线 3D 碰撞与物理能力安全体检。"""
+        xml_str = self.xml_preview.toPlainText().strip()
+        if not xml_str:
+            return
+        try:
+            profiles = {}
+            if self.choreographer and self.choreographer.last_plan:
+                profiles = self.choreographer.last_plan.vehicle_profiles or {}
+            report = audit_xml_show(xml_str, vehicle_profiles=profiles)
+            summary = report.format_summary()
+            self._log(summary)
+            if not silent:
+                if report.passed:
+                    QMessageBox.information(self, "剧本安全体检通过", summary)
+                else:
+                    QMessageBox.warning(self, "剧本安全体检告警", summary)
+        except Exception as e:
+            self._log(f"⚠️ 安全体检异常: {e}")
 
     def _on_generate_error(self, error_msg: str):
         """生成错误回调。"""

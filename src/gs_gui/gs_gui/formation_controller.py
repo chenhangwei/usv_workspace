@@ -29,25 +29,16 @@ from dataclasses import dataclass, field
 from enum import IntEnum
 from typing import Any, Dict, List, Optional, Tuple
 
-from common_utils import ThreadSafeDict
-
-
-class FormationType(IntEnum):
-    """编队类型枚举"""
-    V_SHAPE = 0      # 人字形
-    LINE = 1          # 横排一字形 (垂直于航向)
-    DIAMOND = 2       # 菱形
-    TRIANGLE = 3      # 三角形
-    COLUMN = 4        # 纵列一字形 (沿航向方向)
-    S_SHAPE = 5       # S形 (纵列+横向正弦摆动)
-    ESCORT = 6        # 护卫队形 (环绕领队均匀分布)
-
-
-@dataclass
-class FormationOffset:
-    """单个跟随者在编队坐标系中的偏移量"""
-    along: float = 0.0   # 沿领队航向方向的偏移 (负值=在后方)
-    cross: float = 0.0   # 垂直于航向方向的偏移 (正值=右侧, 负值=左侧)
+from common_utils import (
+    FormationCalculator,
+    FormationOffset,
+    FormationType,
+    FormationYawMode,
+    ThreadSafeDict,
+    assign_followers_to_slots,
+    local_offset_to_enu,
+    validate_heterogeneous_spacing,
+)
 
 
 @dataclass
@@ -58,285 +49,26 @@ class FormationState:
     leader_id: str = ""
     follower_ids: List[str] = field(default_factory=list)
     formation_type: FormationType = FormationType.V_SHAPE
-    spacing_along: float = 1.0    # 前后间距 (m)
-    spacing_cross: float = 1.0    # 左右间距 (m)
-    update_rate: float = 10.0     # 更新频率 (Hz)
-    leader_timeout: float = 3.0   # 领队超时 (s)
-    follower_speed: float = 0.0   # 跟随者速度 (0=使用默认)
+    spacing_along: float = 1.0      # 前后间距 / 环绕半径 (m)
+    spacing_cross: float = 1.0      # 左右间距 / 摆动振幅 (m)
+    spacing_vertical: float = 0.0   # 垂直分层间距 (m, 3D 立体编队)
+    morph_duration: float = 5.0     # 队形切换平滑过渡时长 (s)
+    orbit_angular_vel: float = 0.0  # 公转角速度 (rad/s)
+    breathing_amp: float = 0.0      # 呼吸伸缩幅度比例
+    breathing_period: float = 8.0   # 呼吸周期 (s)
+    wave_3d_amp: float = 0.0        # 3D 垂直波浪振幅 (m)
+    wave_3d_period: float = 8.0     # 3D 垂直波浪周期 (s)
+    yaw_mode: FormationYawMode = FormationYawMode.FOLLOW_LEADER
+    sync_start_time: float = 0.0    # 全局同步起始时间戳 (Chrony 秒)
+    update_rate: float = 10.0       # 更新频率 (Hz)
+    leader_timeout: float = 3.0     # 领队超时 (s)
+    follower_speed: float = 0.0     # 跟随者速度 (0=使用默认)
 
     # 运行时状态
     last_leader_update: float = 0.0
     leader_position: Optional[Tuple[float, float]] = None
     leader_yaw: float = 0.0
     leader_velocity: float = 0.0
-
-
-class FormationCalculator:
-    """
-    编队偏移量计算器
-    
-    根据编队类型和跟随者数量，计算每个跟随者在编队坐标系中的偏移量。
-    """
-
-    @staticmethod
-    def compute_offsets(
-        formation_type: FormationType,
-        num_followers: int,
-        spacing_along: float,
-        spacing_cross: float,
-    ) -> List[FormationOffset]:
-        """
-        计算所有跟随者的编队偏移量
-        
-        Args:
-            formation_type: 编队类型
-            num_followers: 跟随者数量
-            spacing_along: 前后间距 (m)
-            spacing_cross: 左右间距 (m)
-            
-        Returns:
-            每个跟随者的 FormationOffset 列表 (按跟随者顺序)
-        """
-        if num_followers <= 0:
-            return []
-
-        if formation_type == FormationType.V_SHAPE:
-            return FormationCalculator._v_shape(num_followers, spacing_along, spacing_cross)
-        elif formation_type == FormationType.LINE:
-            return FormationCalculator._line(num_followers, spacing_cross)
-        elif formation_type == FormationType.DIAMOND:
-            return FormationCalculator._diamond(num_followers, spacing_along, spacing_cross)
-        elif formation_type == FormationType.TRIANGLE:
-            return FormationCalculator._triangle(num_followers, spacing_along, spacing_cross)
-        elif formation_type == FormationType.COLUMN:
-            return FormationCalculator._column(num_followers, spacing_along)
-        elif formation_type == FormationType.S_SHAPE:
-            return FormationCalculator._s_shape(num_followers, spacing_along)
-        elif formation_type == FormationType.ESCORT:
-            return FormationCalculator._escort(num_followers, spacing_along)
-        else:
-            # 默认使用人字形
-            return FormationCalculator._v_shape(num_followers, spacing_along, spacing_cross)
-
-    @staticmethod
-    def _v_shape(n: int, dx: float, dy: float) -> List[FormationOffset]:
-        """
-        人字形 (V-Shape) 编队
-        
-        布局 (从上往下看，领队在最前方)：
-        
-                  Leader
-                 ↗     ↖
-            F1(-dx,-dy)  F2(-dx,+dy)
-               ↗             ↖
-        F3(-2dx,-2dy)  F4(-2dx,+2dy)
-              ↗                  ↖
-        F5(-3dx,-3dy)  F6(-3dx,+3dy)
-        ...
-        
-        规则：
-        - 奇数编号跟随者在左侧 (cross < 0)
-        - 偶数编号跟随者在右侧 (cross > 0)
-        - 每一排后退 dx，横向扩展 dy
-        """
-        offsets = []
-        for i in range(n):
-            row = (i // 2) + 1  # 第几排 (从1开始)
-            if i % 2 == 0:
-                # 左侧
-                cross = -row * dy
-            else:
-                # 右侧
-                cross = row * dy
-            along = -row * dx
-            offsets.append(FormationOffset(along=along, cross=cross))
-        return offsets
-
-    @staticmethod
-    def _line(n: int, dy: float) -> List[FormationOffset]:
-        """
-        横排一字形 (Line) 编队 — 横向排列，与领队航向垂直
-        
-        布局：
-        F3  F1  Leader  F2  F4
-        
-        规则：
-        - 所有跟随者与领队在同一排 (along=0)
-        - 奇数编号在左侧，偶数在右侧
-        - 交替排列，间距递增
-        """
-        offsets = []
-        for i in range(n):
-            rank = (i // 2) + 1  # 距离中心的排名
-            if i % 2 == 0:
-                cross = -rank * dy
-            else:
-                cross = rank * dy
-            offsets.append(FormationOffset(along=0.0, cross=cross))
-        return offsets
-
-    @staticmethod
-    def _column(n: int, dx: float) -> List[FormationOffset]:
-        """
-        纵列一字形 (Column) 编队 — 沿领队航向方向纵向排列
-        
-        布局 (从上往下看，领队在最前方)：
-        
-            Leader
-              F1    (-dx, 0)
-              F2    (-2dx, 0)
-              F3    (-3dx, 0)
-              ...
-        
-        规则：
-        - 所有跟随者在领队正后方 (cross=0)
-        - 按顺序递增间距
-        """
-        offsets = []
-        for i in range(n):
-            along = -(i + 1) * dx
-            offsets.append(FormationOffset(along=along, cross=0.0))
-        return offsets
-
-    @staticmethod
-    def _s_shape(n: int, dx: float) -> List[FormationOffset]:
-        """
-        S形 (S-Shape) 编队 — 纵列一字形的动态变体
-        
-        静态基础偏移与 Column 相同 (所有跟随者在领队正后方)，
-        动态横向正弦摆动在 FormationController._formation_update_callback() 中叠加。
-
-        布局基础 (从上往下看)：
-        
-            Leader
-              F1    (-dx, 0) + sin 摆动
-              F2    (-2dx, 0) + sin 摆动
-              F3    (-3dx, 0) + sin 摆动
-              ...
-        
-        参数说明：
-        - spacing_along (dx): 纵向间距，与 Column 一致
-        - spacing_cross: 在运行时作为正弦摆动的振幅
-        - 摆动周期和相位差由 FormationController 常量控制
-        """
-        offsets = []
-        for i in range(n):
-            along = -(i + 1) * dx
-            offsets.append(FormationOffset(along=along, cross=0.0))
-        return offsets
-
-    @staticmethod
-    def _escort(n: int, radius: float) -> List[FormationOffset]:
-        """
-        护卫 (Escort) 队形 — 跟随者均匀环绕领队
-        
-        布局 (从上往下看，领队在中心)：
-        
-                  F3 (前方)
-                ↗      ↖
-            F2            F4
-              ↖          ↗
-                 Leader
-              ↗          ↖
-            F1            F5
-                ↖      ↗
-                  F6 (后方)
-        
-        规则：
-        - spacing_along 作为环绕半径
-        - 所有跟随者均匀分布在以领队为圆心的圆上
-        - 从正后方 (along=-radius) 开始，逆时针均匀分布
-        - 角间距 = 2π / n
-        """
-        offsets = []
-        for i in range(n):
-            angle = math.pi + 2.0 * math.pi * i / n  # 从正后方起始
-            along = radius * math.cos(angle)
-            cross = radius * math.sin(angle)
-            offsets.append(FormationOffset(along=along, cross=cross))
-        return offsets
-
-    @staticmethod
-    def _diamond(n: int, dx: float, dy: float) -> List[FormationOffset]:
-        """
-        菱形 (Diamond) 编队
-        
-        布局 (适合奇数个跟随者；偶数时最后一排可能不对称)：
-        
-              Leader
-             ↗     ↖
-           F1       F2
-          ↗    ↖  ↗    ↖
-        F4    F3(后方中心)  F5
-                ↖  ↗
-                 F6
-        
-        实际实现为菱形网格：
-        - 第1排 (2人): (-dx, ±dy)
-        - 第2排 (1人): (-2dx, 0) — 中心
-        - 第3排 (2人): (-3dx, ±dy)
-        - 第4排 (1人): (-4dx, 0)
-        - ...以此类推
-        """
-        offsets = []
-        row = 1
-        placed = 0
-        while placed < n:
-            if row % 2 == 1:
-                # 奇数排：左右各一个
-                # 左
-                if placed < n:
-                    offsets.append(FormationOffset(along=-row * dx, cross=-dy))
-                    placed += 1
-                # 右
-                if placed < n:
-                    offsets.append(FormationOffset(along=-row * dx, cross=dy))
-                    placed += 1
-            else:
-                # 偶数排：中心一个
-                if placed < n:
-                    offsets.append(FormationOffset(along=-row * dx, cross=0.0))
-                    placed += 1
-            row += 1
-        return offsets
-
-    @staticmethod
-    def _triangle(n: int, dx: float, dy: float) -> List[FormationOffset]:
-        """
-        三角形 (Triangle) 编队 — 倒三角形，领队在顶点
-        
-        布局：
-                Leader
-               ↗     ↖
-             F1       F2
-            ↗    ↖  ↗    ↖
-          F3    F4    F5
-         ↗  ↖  ↗  ↖  ↗  ↖
-        F6  F7  F8  F9
-        
-        规则：
-        - 第 k 排有 (k+1) 个位置，但领队占了第0排
-        - 第 1 排：2人, 第 2 排：3人, 第 3 排：4人...
-        - 每排均匀分布，中心对齐
-        """
-        offsets = []
-        placed = 0
-        row = 1  # 从第1排开始 (领队在第0排)
-        while placed < n:
-            count_in_row = row + 1  # 第 row 排可容纳的人数
-            # 计算这排的起始横向位置 (居中对齐)
-            total_width = (count_in_row - 1) * dy
-            start_cross = -total_width / 2.0
-            
-            for j in range(count_in_row):
-                if placed >= n:
-                    break
-                cross = start_cross + j * dy
-                along = -row * dx
-                offsets.append(FormationOffset(along=along, cross=cross))
-                placed += 1
-            row += 1
-        return offsets
 
 
 class FormationController:
@@ -409,23 +141,17 @@ class FormationController:
         update_rate: float = 10.0,
         leader_timeout: float = 3.0,
         follower_speed: float = 0.0,
+        spacing_vertical: float = 0.0,
+        morph_duration: float = 5.0,
+        orbit_angular_vel: float = 0.0,
+        breathing_amp: float = 0.0,
+        breathing_period: float = 8.0,
+        wave_3d_amp: float = 0.0,
+        wave_3d_period: float = 8.0,
+        yaw_mode: int = 0,
+        optimize_slots: bool = True,
     ) -> bool:
-        """
-        配置编队参数
-        
-        Args:
-            leader_id: 领队 USV ID
-            follower_ids: 跟随者 USV ID 列表
-            formation_type: 编队类型
-            spacing_along: 前后间距 (m)
-            spacing_cross: 左右间距 (m)
-            update_rate: 更新频率 (Hz)
-            leader_timeout: 领队超时 (s)
-            follower_speed: 跟随者速度 (0=使用默认)
-            
-        Returns:
-            配置是否成功
-        """
+        """配置 3D 异构编队参数（含最优无交叉指派与安全包络校验）。"""
         if not leader_id:
             self.node.get_logger().error("编队配置失败：未指定领队")
             return False
@@ -439,27 +165,85 @@ class FormationController:
         self.state.leader_id = leader_id
         self.state.follower_ids = list(follower_ids)
         self.state.formation_type = FormationType(formation_type)
-        self.state.spacing_along = max(0.3, spacing_along)  # 最小 0.3m
-        self.state.spacing_cross = max(0.3, spacing_cross)
-        self.state.update_rate = max(1.0, min(20.0, update_rate))
-        self.state.leader_timeout = max(1.0, leader_timeout)
-        self.state.follower_speed = max(0.0, follower_speed)
+        self.state.spacing_along = max(0.3, float(spacing_along))
+        self.state.spacing_cross = max(0.3, float(spacing_cross))
+        self.state.spacing_vertical = float(spacing_vertical)
+        self.state.morph_duration = max(0.0, float(morph_duration))
+        self.state.orbit_angular_vel = float(orbit_angular_vel)
+        self.state.breathing_amp = max(0.0, min(0.6, float(breathing_amp)))
+        self.state.breathing_period = max(1.0, float(breathing_period))
+        self.state.wave_3d_amp = max(0.0, float(wave_3d_amp))
+        self.state.wave_3d_period = max(1.0, float(wave_3d_period))
+        self.state.yaw_mode = FormationYawMode(int(yaw_mode))
+        self.state.update_rate = max(1.0, min(20.0, float(update_rate)))
+        self.state.leader_timeout = max(1.0, float(leader_timeout))
+        self.state.follower_speed = max(0.0, float(follower_speed))
+        self.state.sync_start_time = self._now()
 
-        # 预计算偏移量
+        # 预计算 3D 偏移量
         self._offsets = FormationCalculator.compute_offsets(
             self.state.formation_type,
             len(self.state.follower_ids),
             self.state.spacing_along,
             self.state.spacing_cross,
+            self.state.spacing_vertical,
         )
+
+        # 最优无交叉槽位指派（基于当前在线位置与机型 2D/3D 约束）
+        if optimize_slots:
+            self._optimize_follower_slot_order()
+
+        # 异构安全包络校验
+        self._check_heterogeneous_safety()
 
         self.node.get_logger().info(
             f"编队配置完成: 领队={leader_id}, "
-            f"跟随者={follower_ids}, "
+            f"跟随者={self.state.follower_ids}, "
             f"队形={self.state.formation_type.name}, "
-            f"间距=({spacing_along}m, {spacing_cross}m)"
+            f"3D间距=({self.state.spacing_along}m, {self.state.spacing_cross}m, dz={self.state.spacing_vertical}m), "
+            f"morph={self.state.morph_duration}s"
         )
         return True
+
+    def _optimize_follower_slot_order(self) -> None:
+        """按最小总位移与 2D/3D 高度兼容自动重排 follower_ids 对应槽位。"""
+        usv_states = getattr(self.node, 'usv_states', {}) or {}
+        leader_st = usv_states.get(self.state.leader_id)
+        if not leader_st or not self._offsets:
+            return
+        lpos = leader_st.get('position', {}) or {}
+        lx, ly, lz = float(lpos.get('x', 0.0)), float(lpos.get('y', 0.0)), float(lpos.get('z', 0.0))
+        lyaw = float(leader_st.get('yaw', 0.0))
+
+        slot_world = [local_offset_to_enu(lx, ly, lz, lyaw, off) for off in self._offsets]
+        current_pos: Dict[str, Tuple[float, float, float]] = {}
+        pmodes: Dict[str, str] = {}
+        for fid in self.state.follower_ids:
+            st = usv_states.get(fid, {}) or {}
+            pos = st.get('position', {}) or {}
+            if 'x' in pos and 'y' in pos:
+                current_pos[fid] = (float(pos.get('x', 0.0)), float(pos.get('y', 0.0)), float(pos.get('z', 0.0)))
+            pmodes[fid] = str(st.get('platform_mode', '3d')).lower()
+
+        if current_pos:
+            self.state.follower_ids = assign_followers_to_slots(
+                self.state.follower_ids, current_pos, slot_world, pmodes
+            )
+
+    def _check_heterogeneous_safety(self) -> None:
+        """校验异构载具安全包络间距，若过近则输出建议放大倍率警告。"""
+        usv_states = getattr(self.node, 'usv_states', {}) or {}
+        leader_r = float((usv_states.get(self.state.leader_id, {}) or {}).get('safety_radius', 0.5) or 0.5)
+        follower_radii = [
+            float((usv_states.get(fid, {}) or {}).get('safety_radius', 0.5) or 0.5)
+            for fid in self.state.follower_ids
+        ]
+        ok, scale = validate_heterogeneous_spacing(self._offsets, follower_radii, leader_radius=leader_r)
+        if not ok:
+            self.node.get_logger().warn(
+                f"⚠️ 异构编队间距小于安全包络！建议将间距放大至少 {scale:.2f}x "
+                f"(leader_r={leader_r:.2f}m, follower_r={[round(r, 2) for r in follower_radii]})"
+            )
 
     def set_leader_path(self, waypoints: List[Dict]) -> bool:
         """
@@ -626,37 +410,79 @@ class FormationController:
         self.node.get_logger().info(f"编队模式已停止: {reason}")
         self._emit_formation_status("stopped")
 
-    def update_formation_type(self, formation_type: FormationType) -> None:
-        """运行中切换队形"""
-        self.state.formation_type = formation_type
-        self._offsets = FormationCalculator.compute_offsets(
-            formation_type,
-            len(self.state.follower_ids),
-            self.state.spacing_along,
-            self.state.spacing_cross,
-        )
-        # 重新下发配置到 USV 端
-        if self.state.active:
-            self._publish_formation_config(active=True)
-        self.node.get_logger().info(f"编队队形切换为: {formation_type.name}")
-        self._emit_formation_status("running")
-
-    def update_spacing(self, spacing_along: float, spacing_cross: float) -> None:
-        """运行中调整间距"""
-        self.state.spacing_along = max(0.3, spacing_along)
-        self.state.spacing_cross = max(0.3, spacing_cross)
+    def update_formation_type(self, formation_type: FormationType, morph_duration: Optional[float] = None) -> None:
+        """运行中平滑切换队形（自动重排最优无交叉槽位）。"""
+        self.state.formation_type = FormationType(formation_type)
+        if morph_duration is not None:
+            self.state.morph_duration = max(0.0, float(morph_duration))
         self._offsets = FormationCalculator.compute_offsets(
             self.state.formation_type,
             len(self.state.follower_ids),
             self.state.spacing_along,
             self.state.spacing_cross,
+            self.state.spacing_vertical,
         )
-        # 重新下发配置到 USV 端
+        self._optimize_follower_slot_order()
+        self._check_heterogeneous_safety()
         if self.state.active:
             self._publish_formation_config(active=True)
         self.node.get_logger().info(
-            f"编队间距更新: along={self.state.spacing_along}m, cross={self.state.spacing_cross}m"
+            f"编队队形切换为: {self.state.formation_type.name} (morph={self.state.morph_duration}s)"
         )
+        self._emit_formation_status("running")
+
+    def update_spacing(
+        self,
+        spacing_along: float,
+        spacing_cross: float,
+        spacing_vertical: Optional[float] = None,
+    ) -> None:
+        """运行中平滑调整 3D 间距"""
+        self.state.spacing_along = max(0.3, float(spacing_along))
+        self.state.spacing_cross = max(0.3, float(spacing_cross))
+        if spacing_vertical is not None:
+            self.state.spacing_vertical = float(spacing_vertical)
+        self._offsets = FormationCalculator.compute_offsets(
+            self.state.formation_type,
+            len(self.state.follower_ids),
+            self.state.spacing_along,
+            self.state.spacing_cross,
+            self.state.spacing_vertical,
+        )
+        self._check_heterogeneous_safety()
+        if self.state.active:
+            self._publish_formation_config(active=True)
+        self.node.get_logger().info(
+            f"编队间距更新: along={self.state.spacing_along}m, "
+            f"cross={self.state.spacing_cross}m, dz={self.state.spacing_vertical}m"
+        )
+
+    def update_dynamic_params(
+        self,
+        orbit_angular_vel: Optional[float] = None,
+        breathing_amp: Optional[float] = None,
+        breathing_period: Optional[float] = None,
+        wave_3d_amp: Optional[float] = None,
+        wave_3d_period: Optional[float] = None,
+        yaw_mode: Optional[int] = None,
+    ) -> None:
+        """运行中动态调整公转/呼吸/3D波浪/航向演绎算子。"""
+        if orbit_angular_vel is not None:
+            self.state.orbit_angular_vel = float(orbit_angular_vel)
+        if breathing_amp is not None:
+            self.state.breathing_amp = max(0.0, min(0.6, float(breathing_amp)))
+        if breathing_period is not None:
+            self.state.breathing_period = max(1.0, float(breathing_period))
+        if wave_3d_amp is not None:
+            self.state.wave_3d_amp = max(0.0, float(wave_3d_amp))
+        if wave_3d_period is not None:
+            self.state.wave_3d_period = max(1.0, float(wave_3d_period))
+        if yaw_mode is not None:
+            self.state.yaw_mode = FormationYawMode(int(yaw_mode))
+        self.state.sync_start_time = self._now()
+        if self.state.active:
+            self._publish_formation_config(active=True)
+        self._emit_formation_status("running")
 
     def is_active(self) -> bool:
         """编队是否在运行"""
@@ -676,6 +502,10 @@ class FormationController:
             FormationType.TRIANGLE: "三角形",
             FormationType.S_SHAPE: "S形",
             FormationType.ESCORT: "护卫",
+            FormationType.MOTHERSHIP_ESCORT: "母舰立体护航",
+            FormationType.SKY_WATER_MIRROR: "天地镜像",
+            FormationType.HELIX_3D: "3D螺旋阶梯",
+            FormationType.CROWN_3D: "立体皇冠",
         }
         return {
             'group_id': self.group_id,
@@ -686,8 +516,14 @@ class FormationController:
             'formation_type_name': type_names.get(self.state.formation_type, "未知"),
             'spacing_along': self.state.spacing_along,
             'spacing_cross': self.state.spacing_cross,
+            'spacing_vertical': self.state.spacing_vertical,
+            'morph_duration': self.state.morph_duration,
+            'orbit_angular_vel': self.state.orbit_angular_vel,
+            'breathing_amp': self.state.breathing_amp,
+            'wave_3d_amp': self.state.wave_3d_amp,
+            'yaw_mode': int(self.state.yaw_mode),
             'follower_count': len(self.state.follower_ids),
-            'offsets': [(o.along, o.cross) for o in self._offsets],
+            'offsets': [(o.along, o.cross, o.vertical) for o in self._offsets],
             'deviations': dict(self._follower_deviation),
         }
 
@@ -760,6 +596,15 @@ class FormationController:
         config.formation_type = int(self.state.formation_type)
         config.spacing_along = float(self.state.spacing_along)
         config.spacing_cross = float(self.state.spacing_cross)
+        config.spacing_vertical = float(self.state.spacing_vertical)
+        config.morph_duration = float(self.state.morph_duration)
+        config.orbit_angular_vel = float(self.state.orbit_angular_vel)
+        config.breathing_amp = float(self.state.breathing_amp)
+        config.breathing_period = float(self.state.breathing_period)
+        config.wave_3d_amp = float(self.state.wave_3d_amp)
+        config.wave_3d_period = float(self.state.wave_3d_period)
+        config.yaw_mode = int(self.state.yaw_mode)
+        config.sync_start_time = float(self.state.sync_start_time or self._now())
         config.update_rate = float(self.state.update_rate)
         config.leader_timeout = float(self.state.leader_timeout)
         config.follower_speed = float(self.state.follower_speed)
@@ -889,6 +734,14 @@ class FormationManager:
                 update_rate=cfg.get('update_rate', 10.0),
                 leader_timeout=cfg.get('leader_timeout', 3.0),
                 follower_speed=cfg.get('follower_speed', 0.0),
+                spacing_vertical=cfg.get('spacing_vertical', 0.0),
+                morph_duration=cfg.get('morph_duration', 5.0),
+                orbit_angular_vel=cfg.get('orbit_angular_vel', 0.0),
+                breathing_amp=cfg.get('breathing_amp', 0.0),
+                breathing_period=cfg.get('breathing_period', 8.0),
+                wave_3d_amp=cfg.get('wave_3d_amp', 0.0),
+                wave_3d_period=cfg.get('wave_3d_period', 8.0),
+                yaw_mode=cfg.get('yaw_mode', 0),
             )
             if not success:
                 self.node.get_logger().error(f"编队组 '{group_id}' 配置失败")

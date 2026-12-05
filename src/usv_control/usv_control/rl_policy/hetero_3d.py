@@ -334,33 +334,33 @@ VEHICLE_SPECS: Dict[str, VehicleSpec] = {
         radius_xy=17.50,       # 46.67x 无人船基准 (28.0m 艇长 -> 双艇碰撞距 35.0m, 擦肩 42.0m, DCPA 56.9m)
         radius_z=4.40,         # 7.0m 体高 * 0.625 安全系数 (双艇垂向碰撞距 8.8m, 错层目标 10.6m+)
         v_min=0.0,
-        v_max=2.50,
-        v_cruise=1.50,
-        vz_max=0.70,
-        omega_max=0.40,
-        tau_v=1.80,
-        tau_vz=1.10,
-        tau_omega=1.00,
-        reach_xy=8.00,         # 28.0m 单向巨型飞艇 (0.29x 艇长, > 最小转弯半径 ~6.5m): 适配大惯性回切半径
+        v_max=22.00,           # ~79 km/h 满推极速 (含户外抗风余量)
+        v_cruise=16.67,        # 60 km/h 无风标称巡航速度 (16.67 m/s)
+        vz_max=3.50,           # 16.67 m/s 下 ~12° 气动爬升/下滑角
+        omega_max=0.85,        # 60 km/h 下充裕偏航权限 (v/w=19.6m < min_turn_radius=22.4m)
+        tau_v=1.60,
+        tau_vz=0.90,
+        tau_omega=0.65,
+        reach_xy=8.00,         # 28.0m 飞艇标准到达阈值 (0.29x 艇长)
         reach_z=2.50,
-        l_ref=65.0,
+        l_ref=160.0,           # 60 km/h (~10s) 归一化前瞻尺度
         z_ref=18.0,
-        detect_xy=220.0,       # ~6.3x 双艇碰撞距（完整覆盖 28m 巨艇 30s+ 错层前瞻窗口，杜绝 DAgger 视界外启动盲区！）
-        detect_z=36.0,
-        cmd_lag=0.60,
-        sway_coupling=1.35,
-        tau_sway=1.60,
+        detect_xy=320.0,       # 60 km/h 对向接近 (~33 m/s) ~10s 立体错层前瞻窗口
+        detect_z=40.0,
+        cmd_lag=0.40,
+        sway_coupling=0.28,    # 60 km/h 大尾翼强航向静稳定，小侧滑角
+        tau_sway=0.85,
         z_floor=7.50,          # 28m 巨艇离地安全底线 7.5m (体高半宽 4.4m + 地面安全裕度)
-        layer_engage_s=18.0,   # 18.0s 超前瞻稳健升降: 巨艇水平偏航惯性极大 (R_xy/R_z ≈ 4:1)，提前缓升/缓降最省航程！
+        layer_engage_s=12.0,   # 12.0s 高速提前错层: 提前缓升/缓降最省航程！
         layer_amp_ratio=0.78,  # 双艇各错 0.78*8.8m ≈ 6.9m (总高差 ~13.8m = 1.56x 包络)
         layer_clear_ratio=1.24,
         xy_fallback_gain=1.10, # 若低空无法下潜导致垂向净空不足，提前展开大半径无人船式右舷走廊平移
-        z_glide_kp=0.34,
+        z_glide_kp=0.55,
         z_glide_kd=0.30,
-        yaw_base_gain=0.46,
+        yaw_base_gain=0.72,
         body_length=28.00,
         min_turn_radius=22.40,         # 28.0m 巨型飞艇 -> 协调过弯最小半径 22.40m (0.80x 艇长)
-        turn_speed_floor_ratio=0.84,
+        turn_speed_floor_ratio=0.78,
     ),
 }
 

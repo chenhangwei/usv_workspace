@@ -2011,7 +2011,8 @@ def analyze_log_file(log_file: Path, batch_mode: bool = False) -> bool:
             report_data['csv_name'] = log_file.name
             if not batch_mode:
                 # 单文件模式: 直接生成独立 HTML 报告
-                html_path = generate_html_report(report_data, output_path, csv_name=log_file.name)
+                _cli_lang = 'en' if ('--lang' in sys.argv and sys.argv[sys.argv.index('--lang') + 1].lower().startswith('en')) else 'zh'
+                html_path = generate_html_report(report_data, output_path, csv_name=log_file.name, lang=_cli_lang)
                 print(f"   🌐 HTML报告: {html_path}")
                 print(f"   💡 浏览器打开: file://{html_path.resolve()}")
         except Exception as e:
@@ -3363,8 +3364,9 @@ def analyze_merged_logs(log_files: list, batch_mode: bool = True):
             report_data = extract_report_data(all_data, merged_header)
             report_data['csv_name'] = f"{usv_id} ({len(log_files)} tasks)"
             if not batch_mode:
+                _cli_lang = 'en' if ('--lang' in sys.argv and sys.argv[sys.argv.index('--lang') + 1].lower().startswith('en')) else 'zh'
                 html_path = generate_html_report(report_data, output_path,
-                                                  csv_name=report_data['csv_name'])
+                                                  csv_name=report_data['csv_name'], lang=_cli_lang)
                 print(f"   🌐 HTML报告: {html_path}")
                 print(f"   💡 浏览器打开: file://{html_path.resolve()}")
         except Exception as e:
@@ -3417,10 +3419,11 @@ def _find_latest_session_files(directory: Path, window_sec: float = 180.0) -> li
 
 
 def main():
-    # 确定日志路径 — 支持多个参数及 --latest-session / --output-dir
+    # 确定日志路径 — 支持多个参数及 --latest-session / --output-dir / --lang
     log_files = []
     latest_session = False
     custom_out_dir: Path | None = None
+    report_lang = 'zh'
     raw_args = sys.argv[1:]
     idx_arg = 0
     pos_args = []
@@ -3431,6 +3434,10 @@ def main():
             idx_arg += 1
         elif a in ('--output-dir', '-o') and idx_arg + 1 < len(raw_args):
             custom_out_dir = Path(raw_args[idx_arg + 1])
+            idx_arg += 2
+        elif a == '--lang' and idx_arg + 1 < len(raw_args):
+            cand_lang = str(raw_args[idx_arg + 1]).strip().lower()
+            report_lang = 'en' if cand_lang.startswith('en') else 'zh'
             idx_arg += 2
         else:
             pos_args.append(a)
@@ -3527,9 +3534,13 @@ def main():
                 str(rd.get('info', {}).get('vehicle_label') or rd.get('vehicle_label') or '载具')
                 for rd in all_report_data
             })
-            fleet_desc = '/'.join(v_labels) if v_labels else '集群'
-            title = f'异构集群多航次分析报告 ({len(all_report_data)} 载具 · {fleet_desc})'
-            html_path = generate_multi_html_report(all_report_data, multi_output, title=title)
+            fleet_desc = '/'.join(v_labels) if v_labels else ('Swarm' if report_lang == 'en' else '集群')
+            title = (
+                f'Heterogeneous Swarm Navigation Report ({len(all_report_data)} Vehicles · {fleet_desc})'
+                if report_lang == 'en'
+                else f'异构集群多航次分析报告 ({len(all_report_data)} 载具 · {fleet_desc})'
+            )
+            html_path = generate_multi_html_report(all_report_data, multi_output, title=title, lang=report_lang)
             print(f"\n🌐 多载具合并HTML报告: {html_path}")
             print(f"💡 浏览器打开: file://{html_path.resolve()}")
         except Exception as e:

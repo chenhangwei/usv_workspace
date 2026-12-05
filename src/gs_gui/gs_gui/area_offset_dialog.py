@@ -20,6 +20,7 @@ from PyQt5.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel,
 from PyQt5.QtCore import Qt
 
 from . import location_db
+from .i18n import t as _i18n_t
 
 
 class AreaOffsetDialog(QDialog):
@@ -35,7 +36,7 @@ class AreaOffsetDialog(QDialog):
         """
         super().__init__(parent)
         self.parent_window = parent  # 保存父窗口引用，用于获取USV位置
-        self.setWindowTitle("设置任务坐标系原点偏移量及偏转")
+        self.setWindowTitle(_i18n_t("设置任务坐标系原点偏移量及偏转", "Mission Coordinate Offset & Rotation"))
         self.setModal(True)
         self.resize(400, 320)
         
@@ -59,30 +60,38 @@ class AreaOffsetDialog(QDialog):
         layout = QVBoxLayout(self)
         
         # 说明标签
-        info_label = QLabel(
+        info_label = QLabel(_i18n_t(
             "设置任务坐标系原点（Area Center）在全局地图坐标系中的位置及偏转：\n"
             "• 任务文件中的坐标是相对于Area Center的\n"
             "• 该偏移量和角度将Area坐标转换为全局Map坐标\n"
             "• 旋转基于Area Center原点\n"
-            "• USV会自动转换为本地坐标执行"
-        )
+            "• USV会自动转换为本地坐标执行",
+            "Configure Mission Area Center offset and rotation in Global Map frame:\n"
+            "• Mission file coordinates are relative to Area Center\n"
+            "• Offset & angle transform Area coordinates into Global Map frame\n"
+            "• Rotation is centered at Area Center origin\n"
+            "• Vehicles convert to local coordinates automatically",
+        ))
         info_label.setWordWrap(True)
         info_label.setStyleSheet("color: #555; font-size: 10pt; padding: 10px;")
         layout.addWidget(info_label)
         
         # 坐标输入组
         # 地点数据组（位于说明与坐标组之间）
-        location_group = QGroupBox("地点数据")
+        location_group = QGroupBox(_i18n_t("地点数据", "Saved Locations"))
         loc_layout = QVBoxLayout()
 
         # 第一行：地点名称（标签 + 下拉/输入），下拉框水平弹性伸缩
         name_row = QHBoxLayout()
-        name_label = QLabel("地点名称:")
+        name_label = QLabel(_i18n_t("地点名称:", "Location:"))
         name_label.setMinimumWidth(80)
         self.name_combo = QComboBox()
         self.name_combo.setEditable(True)
         self.name_combo.setInsertPolicy(QComboBox.NoInsert)
-        self.name_combo.setToolTip("选择或输入地点名称；选择后会加载对应偏移量数据")
+        self.name_combo.setToolTip(_i18n_t(
+            "选择或输入地点名称；选择后会加载对应偏移量数据",
+            "Select or enter a location name to load its saved offset",
+        ))
         # 当从下拉列表选择或索引改变时，加载对应记录
         self.name_combo.activated.connect(lambda idx: self._on_location_selected(self.name_combo.currentText()))
         self.name_combo.currentIndexChanged.connect(lambda idx: self._on_location_selected(self.name_combo.currentText()))
@@ -100,11 +109,11 @@ class AreaOffsetDialog(QDialog):
 
         # 第二行：按钮（增加、删除），单独一行放在下方
         btn_row = QHBoxLayout()
-        add_button = QPushButton("增加")
-        add_button.setToolTip("将下面的偏移量保存到数据库，名称相同则覆盖")
+        add_button = QPushButton(_i18n_t("增加", "Save"))
+        add_button.setToolTip(_i18n_t("将下面的偏移量保存到数据库，名称相同则覆盖", "Save offset to database (overwrites same name)"))
         add_button.clicked.connect(self._save_location)
-        del_button = QPushButton("删除")
-        del_button.setToolTip("从数据库删除当前地点，并重置偏移量为0")
+        del_button = QPushButton(_i18n_t("删除", "Delete"))
+        del_button.setToolTip(_i18n_t("从数据库删除当前地点，并重置偏移量为0", "Delete current location and reset offset to 0"))
         del_button.clicked.connect(self._delete_location)
         btn_row.addWidget(add_button)
         btn_row.addWidget(del_button)
@@ -122,12 +131,12 @@ class AreaOffsetDialog(QDialog):
             pass
         self._populate_location_names()
 
-        coord_group = QGroupBox("偏移量坐标 (单位: 米) 与 旋转")
+        coord_group = QGroupBox(_i18n_t("偏移量坐标 (单位: 米) 与 旋转", "Offset Coordinates (m) & Rotation"))
         coord_layout = QVBoxLayout()
         
         # X坐标
         x_layout = QHBoxLayout()
-        x_label = QLabel("X 偏移量:")
+        x_label = QLabel(_i18n_t("X 偏移量:", "X Offset:"))
         x_label.setMinimumWidth(80)
         self.x_spinbox = QDoubleSpinBox()
         self.x_spinbox.setRange(-10000.0, 10000.0)
@@ -140,7 +149,7 @@ class AreaOffsetDialog(QDialog):
         
         # Y坐标
         y_layout = QHBoxLayout()
-        y_label = QLabel("Y 偏移量:")
+        y_label = QLabel(_i18n_t("Y 偏移量:", "Y Offset:"))
         y_label.setMinimumWidth(80)
         self.y_spinbox = QDoubleSpinBox()
         self.y_spinbox.setRange(-10000.0, 10000.0)
@@ -153,7 +162,7 @@ class AreaOffsetDialog(QDialog):
         
         # Z坐标
         z_layout = QHBoxLayout()
-        z_label = QLabel("Z 偏移量:")
+        z_label = QLabel(_i18n_t("Z 偏移量:", "Z Offset:"))
         z_label.setMinimumWidth(80)
         self.z_spinbox = QDoubleSpinBox()
         self.z_spinbox.setRange(-1000.0, 1000.0)
@@ -166,13 +175,13 @@ class AreaOffsetDialog(QDialog):
         
         # 旋转角度 (Angle)
         angle_layout = QHBoxLayout()
-        angle_label = QLabel("偏转角度:")
+        angle_label = QLabel(_i18n_t("偏转角度:", "Rotation:"))
         angle_label.setMinimumWidth(80)
         self.angle_spinbox = QSpinBox()
         self.angle_spinbox.setRange(0, 359)
         self.angle_spinbox.setValue(self.offset_angle)
         self.angle_spinbox.setSuffix(" °")
-        self.angle_spinbox.setToolTip("围绕任务坐标系原点旋转的角度 (0-359)")
+        self.angle_spinbox.setToolTip(_i18n_t("围绕任务坐标系原点旋转的角度 (0-359)", "Rotation angle around Area Center (0-359 deg)"))
         angle_layout.addWidget(angle_label)
         angle_layout.addWidget(self.angle_spinbox)
         coord_layout.addLayout(angle_layout)
@@ -184,26 +193,26 @@ class AreaOffsetDialog(QDialog):
         button_layout = QHBoxLayout()
         
         # 获取当前USV位置按钮
-        get_position_button = QPushButton("获取选中USV位置")
-        get_position_button.setToolTip("将当前选中USV的位置自动填充到偏移量坐标栏")
+        get_position_button = QPushButton(_i18n_t("获取选中USV位置", "Use Selected USV Pos"))
+        get_position_button.setToolTip(_i18n_t("将当前选中USV的位置自动填充到偏移量坐标栏", "Fill offset with selected USV position"))
         get_position_button.clicked.connect(self._get_usv_position)
         button_layout.addWidget(get_position_button)
         
         # 重置按钮
-        reset_button = QPushButton("重置为0")
+        reset_button = QPushButton(_i18n_t("重置为0", "Reset to 0"))
         reset_button.clicked.connect(self._reset_values)
         button_layout.addWidget(reset_button)
         
         button_layout.addStretch()
         
         # 确定按钮
-        ok_button = QPushButton("确定")
+        ok_button = QPushButton(_i18n_t("确定", "OK"))
         ok_button.setDefault(True)
         ok_button.clicked.connect(self.accept)
         button_layout.addWidget(ok_button)
         
         # 取消按钮
-        cancel_button = QPushButton("取消")
+        cancel_button = QPushButton(_i18n_t("取消", "Cancel"))
         cancel_button.clicked.connect(self.reject)
         button_layout.addWidget(cancel_button)
         
