@@ -135,14 +135,72 @@ class USVCommandHandler(QObject):
     def departed_land(self, usv_list: List[Dict[str, Any]], altitude: float = -1.0) -> None:
         self._send_flight_command(usv_list, self.ros_signal.land_command, "离群降落 Land", altitude, is_departed=True)
 
-    # ============== 外设控制 ==============
+    # ============== 外设控制（集群时空声场 + 颈部动作） ==============
+    def _emit_sound_scene(self, payload: Dict[str, Any], label: str) -> None:
+        """发送带全局同步时间戳的集群声场指令（Chrony 对齐，零带宽循环演算）。"""
+        data = dict(payload)
+        data['target'] = 'sound'
+        data.setdefault('start_time', time.time())
+        self.ros_signal.str_command.emit(json.dumps(data, ensure_ascii=False))
+        self.append_info(f"🎵 发送集群声场: {label}")
+
     def sound_start(self) -> None:
         self.ros_signal.str_command.emit('sound_start')
-        self.append_info("🔊 发送指令: 开启声音")
+        self.append_info("🔊 发送指令: 开启随机鸣叫")
 
     def sound_stop(self) -> None:
         self.ros_signal.str_command.emit('sound_stop')
         self.append_info("🔇 发送指令: 停止声音")
+
+    def sound_chorus(self, period_s: float = 4.5, sound_type: str = 'synth_chord') -> None:
+        """触发集群五声音阶和弦齐鸣（按载具序号自动分工声部）。"""
+        self._emit_sound_scene(
+            {'mode': 'chorus', 'sound_type': sound_type, 'period_s': float(period_s)},
+            f"和弦齐鸣 ({sound_type})",
+        )
+
+    def sound_domino_wave(self, period_s: float = 5.0, step_s: float = 0.45, sound_type: str = 'synth_ping') -> None:
+        """触发集群多米诺声浪接力（按载具序号依次发声）。"""
+        self._emit_sound_scene(
+            {
+                'mode': 'domino_wave',
+                'sound_type': sound_type,
+                'period_s': float(period_s),
+                'domino_step_s': float(step_s),
+            },
+            f"多米诺声浪 ({sound_type})",
+        )
+
+    def sound_spatial_wave(
+        self,
+        origin: Tuple[float, float, float] = (0.0, 0.0, 0.0),
+        wave_speed: float = 6.0,
+        period_s: float = 6.0,
+        sound_type: str = 'synth_chord',
+    ) -> None:
+        """触发 3D 空间距离延迟声浪（声音从中心向水面与高空立体扩散）。"""
+        self._emit_sound_scene(
+            {
+                'mode': 'spatial_wave',
+                'sound_type': sound_type,
+                'origin': list(origin),
+                'wave_speed': float(wave_speed),
+                'period_s': float(period_s),
+            },
+            f"3D 空间声浪 ({sound_type})",
+        )
+
+    def sound_play_once(self, sound_type: str = 'synth_dolphin') -> None:
+        """向集群发送单次指定音效（如海豚欢呼）。"""
+        self._emit_sound_scene(
+            {'mode': 'play_once', 'sound_type': sound_type, 'repeat_count': 1},
+            f"单次播报 ({sound_type})",
+        )
+
+    def sound_set_volume(self, volume: float) -> None:
+        """实时调整集群音量 (0.0 ~ 1.0)。"""
+        vol = max(0.0, min(1.0, float(volume)))
+        self._emit_sound_scene({'volume': round(vol, 2)}, f"音量 {int(round(vol * 100))}%")
 
     def neck_swinging(self) -> None:
         self.ros_signal.str_command.emit('neck_swinging')

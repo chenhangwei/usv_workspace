@@ -21,6 +21,8 @@ import torch.nn as nn
 
 HETERO_3D_POLICY_FORMAT = 'hetero_3d_attention_v1'
 EGO_DIM_3D = 16
+WIND_OBS_DIM_3D = 3  # 机体系三维风速估计 [w_fwd/v_ref, w_lat/v_ref, w_z/vz_ref]
+EGO_DIM_3D_WITH_WIND = EGO_DIM_3D + WIND_OBS_DIM_3D
 NEIGHBOR_DIM_3D = 12
 ACTION_DIM_3D = 3
 ACTION_DIM_DOLPHIN_6D = 6  # [v_fwd, vz, omega_z, bank_roll, pitch_up, roll_rate_cmd]
@@ -341,8 +343,8 @@ VEHICLE_SPECS: Dict[str, VehicleSpec] = {
         tau_v=1.60,
         tau_vz=0.90,
         tau_omega=0.65,
-        reach_xy=8.00,         # 28.0m 飞艇标准到达阈值 (0.29x 艇长)
-        reach_z=2.50,
+        reach_xy=15.00,        # 28.0m 飞艇标准到达阈值 (0.54x 艇长，适配 22.4m 最小转弯半径与风扰)
+        reach_z=8.00,          # ~1.14x 艇身直径 (7.0m)，兼容风扰与错层避障高度偏差，同时小于 10m 编队层间距
         l_ref=160.0,           # 60 km/h (~10s) 归一化前瞻尺度
         z_ref=18.0,
         detect_xy=320.0,       # 60 km/h 对向接近 (~33 m/s) ~10s 立体错层前瞻窗口
@@ -513,6 +515,178 @@ class NeighborState3D:
     radius_z: float = 0.0
 
 
+class OnlineWindEstimator3D:
+    """无硬件空速计的机载在线三维风场估计器（训练端 env_3d 与机载推理端严格同构）。
+
+    物理原理：
+      1. 飞艇/浮空器无侧向推力器（Fy=0），机体系横向地速剥离转弯离心侧滑后的残差
+         `w_lat_meas = v_lat_gnd - v_air_lat_model` 是高置信度的实时侧风测量；
+      2. 前向地速与一阶惯性期望空速的残差 `w_fwd_meas = v_fwd_gnd - v_air_fwd_model`
+         提供顺/逆风观测（配温和滤波增益，兼顾底层速度闭环与大惯性响应）；
+      3. 在世界 ENU 坐标系下维护风矢量 `(wx, wy, wz)`：当航向变化时，不同航向下的高置信度
+         侧风投影自动合成为完整的二维风速与风向；同时过滤急转弯瞬态侧滑干扰。
+    """
+
+    def __init__(
+        self,
+        spec: VehicleSpec,
+        *,
+        tau_lat: float = 0.75,
+        tau_fwd: float = 1.60,
+        tau_z: float = 1.80,
+    ):
+        self.spec = spec
+        self.tau_lat = max(0.15, float(tau_lat))
+        self.tau_fwd = max(0.25, float(tau_fwd))
+        self.tau_z = max(0.25, float(tau_z))
+        self.v_air_fwd: float = 0.0
+        self.v_air_lat: float = 0.0
+        self.v_air_z: float = 0.0
+        self.wx: float = 0.0
+        self.wy: float = 0.0
+        self.wz: float = 0.0
+        self._initialized: bool = False
+
+    def reset(
+        self,
+        wx: float = 0.0,
+        wy: float = 0.0,
+        wz: float = 0.0,
+        *,
+        v_air_fwd: float = 0.0,
+        v_air_lat: float = 0.0,
+        v_air_z: float = 0.0,
+    ) -> None:
+        self.wx = float(wx)
+        self.wy = float(wy)
+        self.wz = float(wz)
+        self.v_air_fwd = float(v_air_fwd)
+        self.v_air_lat = float(v_air_lat)
+        self.v_air_z = float(v_air_z)
+        self._initialized = False
+
+    @property
+    def wind_world(self) -> Tuple[float, float, float]:
+        return (self.wx, self.wy, self.wz)
+
+    def wind_body(self, yaw: float) -> Tuple[float, float, float]:
+        cy = math.cos(yaw)
+        sy = math.sin(yaw)
+        w_fwd = self.wx * cy + self.wy * sy
+        w_lat = -self.wx * sy + self.wy * cy
+        return (w_fwd, w_lat, self.wz)
+
+    def update(
+        self,
+        *,
+        dt: float,
+        yaw: float,
+        vel_world: Tuple[float, float, float],
+        omega: float,
+        cmd_v_fwd: float,
+        cmd_vz: float,
+        active: bool = True,
+        measured_airspeed: Optional[float] = None,
+    ) -> Tuple[float, float, float]:
+        dt_clamped = max(1e-3, min(0.5, float(dt)))
+        vx, vy, vz = float(vel_world[0]), float(vel_world[1]), float(vel_world[2])
+        cy = math.cos(yaw)
+        sy = math.sin(yaw)
+        v_fwd_gnd = vx * cy + vy * sy
+        v_lat_gnd = -vx * sy + vy * cy
+
+        has_airspeed_sensor = (
+            measured_airspeed is not None
+            and math.isfinite(float(measured_airspeed))
+            and -30.0 <= float(measured_airspeed) <= 45.0
+        )
+
+        if not active and not has_airspeed_sensor:
+            decay = math.exp(-dt_clamped / 3.0)
+            self.wx *= decay
+            self.wy *= decay
+            self.wz *= decay
+            self.v_air_fwd = max(0.0, v_fwd_gnd) if self.spec.is_forward_only else v_fwd_gnd
+            self.v_air_lat = 0.0
+            self.v_air_z = vz
+            return self.wind_world
+
+        v_cmd = float(np.clip(cmd_v_fwd, self.spec.v_min, self.spec.v_max))
+        vz_cmd = float(np.clip(cmd_vz, -self.spec.vz_max, self.spec.vz_max))
+
+        if not self._initialized:
+            if has_airspeed_sensor:
+                self.v_air_fwd = float(np.clip(float(measured_airspeed), -2.0 * self.spec.v_max, 2.0 * self.spec.v_max))
+            else:
+                # 首帧以前向指令与地速折中初始化空速状态，避免冷启动瞬间产生虚假大风尖峰
+                self.v_air_fwd = float(np.clip(0.5 * v_cmd + 0.5 * v_fwd_gnd, self.spec.v_min, self.spec.v_max))
+            self.v_air_lat = 0.0
+            self.v_air_z = vz_cmd
+            self._initialized = True
+
+        # 一阶空速惯性预测模型；若配备头部空速计，则直接以实测带符号真真空速 (TAS) 替代指令预测，彻底消除加速滞后与正反馈偏差
+        if has_airspeed_sensor:
+            self.v_air_fwd = float(np.clip(float(measured_airspeed), -2.0 * self.spec.v_max, 2.0 * self.spec.v_max))
+        else:
+            tau_v_eff = (
+                1.8 * self.spec.tau_v
+                if (self.spec.vehicle_type == 'bionic_airship' and v_cmd < self.v_air_fwd)
+                else self.spec.tau_v
+            )
+            alpha_v = 1.0 - math.exp(-dt_clamped / max(tau_v_eff, 0.08))
+            self.v_air_fwd += alpha_v * (v_cmd - self.v_air_fwd)
+        alpha_sway = 1.0 - math.exp(-dt_clamped / max(self.spec.tau_sway, 0.10))
+        alpha_vz = 1.0 - math.exp(-dt_clamped / max(self.spec.tau_vz, 0.08))
+
+        sway_target = -float(self.spec.sway_coupling) * self.v_air_fwd * float(omega)
+        sway_cap = 0.75 * float(self.spec.v_max)
+        sway_target = float(np.clip(sway_target, -sway_cap, sway_cap))
+        self.v_air_lat += alpha_sway * (sway_target - self.v_air_lat)
+        self.v_air_z += alpha_vz * (vz_cmd - self.v_air_z)
+
+        # 机体系瞬时风速测量残差
+        w_fwd_meas = v_fwd_gnd - self.v_air_fwd
+        w_lat_meas = v_lat_gnd - self.v_air_lat
+        w_z_meas = vz - self.v_air_z
+
+        # 将当前世界系风估计投影到机体系，按轴向差异化置信度更新创新量
+        w_fwd_est = self.wx * cy + self.wy * sy
+        w_lat_est = -self.wx * sy + self.wy * cy
+
+        # 急转弯时适当降低瞬时残差更新速率，防止未建模瞬态侧滑污染风估计
+        omega_ratio = abs(float(omega)) / max(float(self.spec.omega_max), 0.2)
+        turn_trust = max(0.25, 1.0 - 0.65 * min(1.0, omega_ratio))
+
+        # 有硬件空速计时，主要依靠高置信度的前向空速残差 (v_fwd_gnd - TAS) 沿机身前向轴更新世界风矢量；
+        # 同时对横向分量保留极慢时间常数 (10.0s) 弱更新：既不会在短时侧风过弯时把已测准的风速抹零，
+        # 又能避免在地面锚泊/稳态迎风悬停时把旋转阶段残留的虚假横向分量永久锁死导致风向偏 40°+。
+        if has_airspeed_sensor:
+            k_lat = (1.0 - math.exp(-dt_clamped / 10.0)) * turn_trust
+            k_fwd = 1.0 - math.exp(-dt_clamped / 0.55)
+        else:
+            k_lat = (1.0 - math.exp(-dt_clamped / self.tau_lat)) * turn_trust
+            k_fwd = (1.0 - math.exp(-dt_clamped / self.tau_fwd)) * turn_trust
+        k_z = 1.0 - math.exp(-dt_clamped / self.tau_z)
+
+        dw_fwd = k_fwd * (w_fwd_meas - w_fwd_est)
+        dw_lat = k_lat * (w_lat_meas - w_lat_est)
+
+        self.wx += dw_fwd * cy - dw_lat * sy
+        self.wy += dw_fwd * sy + dw_lat * cy
+        self.wz += k_z * (w_z_meas - self.wz)
+
+        # 物理风速幅值安全限幅
+        w_xy_cap = max(2.0, 0.90 * float(self.spec.v_cruise))
+        w_xy_mag = math.hypot(self.wx, self.wy)
+        if w_xy_mag > w_xy_cap:
+            scale = w_xy_cap / w_xy_mag
+            self.wx *= scale
+            self.wy *= scale
+        w_z_cap = max(0.5, 0.45 * float(self.spec.vz_max))
+        self.wz = float(np.clip(self.wz, -w_z_cap, w_z_cap))
+        return self.wind_world
+
+
 def resolve_neighbor_radii(nb: NeighborState3D, fallback_spec: VehicleSpec) -> Tuple[float, float]:
     """根据邻机显式安全半径或机型档案确定其 (radius_xy, radius_z)。"""
     r_xy = float(nb.radius_xy) if nb.radius_xy > 1e-3 else 0.0
@@ -677,8 +851,15 @@ def build_hetero_3d_observation(
     max_neighbors: int = 6,
     ego_id: str = '',
     roll_trigger_cue: float = 0.0,
+    wind_est_world: Optional[Tuple[float, float, float]] = None,
+    include_wind: bool = False,
 ) -> np.ndarray:
-    """构建固定布局的 3D 异构观测向量 [EGO_DIM_3D + max_neighbors * NEIGHBOR_DIM_3D]。"""
+    """构建固定布局的 3D 异构观测向量 [ego_dim + max_neighbors * NEIGHBOR_DIM_3D]。
+
+    当 `include_wind=False`（默认）时，`ego_dim = EGO_DIM_3D (16)`，完全向后兼容既有模型；
+    当 `include_wind=True` 时，`ego_dim = EGO_DIM_3D_WITH_WIND (19)`，在 ego 末尾追加
+    机体系三维风速估计 `[w_fwd/v_ref, w_lat/v_ref, w_z/vz_ref]`。
+    """
     px, py, pz = float(pos[0]), float(pos[1]), float(pos[2])
     vx, vy, vz = float(vel_world[0]), float(vel_world[1]), float(vel_world[2])
 
@@ -819,7 +1000,7 @@ def build_hetero_3d_observation(
         float(max(-2.0, min(2.0, roll_trigger_cue)))
         if spec.supports_6dof_bank_roll else 0.0
     )
-    ego = np.array([
+    ego_vals = [
         min(4.0, dist_xy / spec.l_ref),
         max(-3.0, min(3.0, dz_v / spec.z_ref)),
         math.cos(heading_error),
@@ -836,7 +1017,19 @@ def build_hetero_3d_observation(
         eff_roll_cue,
         min(4.0, min_sep_ratio),
         1.0 if spec.is_forward_only else 0.0,
-    ], dtype=np.float32)
+    ]
+    if include_wind:
+        wx_e, wy_e, wz_e = (0.0, 0.0, 0.0) if wind_est_world is None else (
+            float(wind_est_world[0]), float(wind_est_world[1]), float(wind_est_world[2])
+        )
+        w_fwd_b = wx_e * cos_y + wy_e * sin_y
+        w_lat_b = -wx_e * sin_y + wy_e * cos_y
+        ego_vals.extend([
+            max(-1.5, min(1.5, w_fwd_b / v_ref)),
+            max(-1.5, min(1.5, w_lat_b / v_ref)),
+            max(-1.5, min(1.5, wz_e / vz_ref)),
+        ])
+    ego = np.array(ego_vals, dtype=np.float32)
 
     nb_block = np.zeros((max_neighbors, NEIGHBOR_DIM_3D), dtype=np.float32)
     for idx, (_, feat) in enumerate(scored_neighbors[:max_neighbors]):
@@ -1010,6 +1203,7 @@ class Hetero3DAttentionActor(nn.Module):
         num_heads: int = 2,
         action_low: Sequence[float] = (0.0, -0.8, -1.0),
         action_high: Sequence[float] = (1.5, 0.8, 1.0),
+        ego_dim: int = EGO_DIM_3D,
     ):
         super().__init__()
         low_list = list(action_low)
@@ -1017,20 +1211,20 @@ class Hetero3DAttentionActor(nn.Module):
         if len(low_list) != len(high_list) or len(low_list) < ACTION_DIM_3D:
             raise ValueError(f'Invalid action bounds length: low={len(low_list)}, high={len(high_list)}')
         self.max_neighbors = int(max_neighbors)
-        self.ego_dim = EGO_DIM_3D
+        self.ego_dim = int(ego_dim)
         self.neighbor_dim = NEIGHBOR_DIM_3D
         self.action_dim = len(low_list)
-        self.obs_dim = EGO_DIM_3D + self.max_neighbors * NEIGHBOR_DIM_3D
+        self.obs_dim = self.ego_dim + self.max_neighbors * NEIGHBOR_DIM_3D
 
         self.neighbor_attention = NeighborAttentionEncoder3D(
-            ego_dim=EGO_DIM_3D,
+            ego_dim=self.ego_dim,
             neighbor_dim=NEIGHBOR_DIM_3D,
             embed_dim=embed_dim,
             num_heads=num_heads,
         )
 
         layers: list[nn.Module] = []
-        cur = EGO_DIM_3D + embed_dim
+        cur = self.ego_dim + embed_dim
         for h in hidden_sizes:
             layers.append(nn.Linear(cur, int(h)))
             layers.append(nn.Tanh())
@@ -1054,8 +1248,8 @@ class Hetero3DAttentionActor(nn.Module):
         -obs_mean / obs_std != 0！因此必须显式传入原始未归一化观测提取的 neighbor_mask，
         并在编码前将无效邻机槽位重新清零，彻底杜绝幻觉邻机干扰单机/稀疏编队导航！
         """
-        ego = obs[:, :EGO_DIM_3D]
-        nb_flat = obs[:, EGO_DIM_3D:self.obs_dim]
+        ego = obs[:, :self.ego_dim]
+        nb_flat = obs[:, self.ego_dim:self.obs_dim]
         neighbors = nb_flat.view(-1, self.max_neighbors, NEIGHBOR_DIM_3D)
         if neighbor_mask is None:
             # 未归一化原始观测回退：dist_3d_norm 在 index 6，>0 表示有效邻机
@@ -1094,6 +1288,7 @@ class LoadedHetero3DPolicy:
         self.device = torch.device(device)
         self.actor = actor.to(self.device).eval()
         self.spec = spec
+        self.ego_dim = int(actor.ego_dim)
         self.max_neighbors = actor.max_neighbors
         self.obs_dim = actor.obs_dim
         self.action_dim = actor.action_dim
@@ -1103,9 +1298,13 @@ class LoadedHetero3DPolicy:
         self.obs_std = None if obs_std is None else np.maximum(np.asarray(obs_std, dtype=np.float32), 1e-3)
         self.checkpoint_meta = checkpoint_meta or {}
 
+    @property
+    def uses_wind_obs(self) -> bool:
+        return self.ego_dim >= EGO_DIM_3D_WITH_WIND
+
     def predict(self, obs: np.ndarray) -> np.ndarray:
         raw_vec = np.asarray(obs, dtype=np.float32)
-        raw_nb = raw_vec[EGO_DIM_3D:self.obs_dim].reshape(self.max_neighbors, NEIGHBOR_DIM_3D)
+        raw_nb = raw_vec[self.ego_dim:self.obs_dim].reshape(self.max_neighbors, NEIGHBOR_DIM_3D)
         raw_mask = torch.from_numpy((raw_nb[:, 6] > 1e-6).copy()).unsqueeze(0).to(self.device)
         vec = raw_vec
         if self.obs_mean is not None and self.obs_std is not None:
@@ -1129,6 +1328,7 @@ def load_hetero_3d_policy(
         vehicle_type_override or str(checkpoint.get('vehicle_type', 'flying_sphere'))
     )
     spec = get_vehicle_spec(vtype)
+    ego_dim = int(checkpoint.get('ego_dim', EGO_DIM_3D))
     max_neighbors = int(checkpoint.get('max_neighbors', 6))
     hidden_sizes = tuple(int(x) for x in checkpoint.get('hidden_sizes', (128, 128)))
     embed_dim = int(checkpoint.get('embed_dim', 48))
@@ -1143,6 +1343,7 @@ def load_hetero_3d_policy(
         num_heads=num_heads,
         action_low=action_low,
         action_high=action_high,
+        ego_dim=ego_dim,
     )
     actor.load_state_dict(checkpoint['state_dict'], strict=True)
 

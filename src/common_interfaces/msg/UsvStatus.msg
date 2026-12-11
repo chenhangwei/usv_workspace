@@ -58,6 +58,26 @@ float64 heading                  # 航向角 [rad, 0-2π)
 float64 altitude_relative        # 相对高度 [m]
 float64 altitude_amsl            # 海拔高度 AMSL [m]
 
+# ==================== GNSS 全球定位与 EKF 参考原点 ====================
+float64 latitude                 # WGS84 纬度 [deg]
+float64 longitude                # WGS84 经度 [deg]
+bool global_position_valid       # 全球经纬高是否有效
+float64 ref_lat                  # EKF2 局部坐标原点纬度 [deg]
+float64 ref_lon                  # EKF2 局部坐标原点经度 [deg]
+float32 ref_alt                  # EKF2 局部坐标原点海拔 AMSL [m]
+bool ref_origin_valid            # EKF2 局部参考原点是否有效
+uint8 gps_fix_type               # GPS 定位类型 (3=3D, 5=RTK Float, 6=RTK Fixed)
+uint8 gps_satellites_used        # 参与解算卫星数
+float32 gps_eph                  # 水平定位精度 EPH [m]
+float32 gps_epv                  # 垂直定位精度 EPV [m]
+
+# ==================== 飞艇气囊气压摘要 (仅 bionic_airship 有效) ====================
+bool envelope_pressure_valid     # 飞艇囊压遥测是否有效（非飞艇机架恒为 false）
+float32 envelope_diff_pressure_pa # 气囊内外差压 ΔP [Pa]
+uint8 envelope_pressure_state    # 对应 AirshipEnvelopeStatus.STATE_*
+float32 max_safe_climb_speed     # 囊压耦合允许最大爬升速度 [m/s]
+float32 max_safe_descent_speed   # 囊压耦合允许最大下降速度 [m/s]
+
 # ==================== 电池信息 ====================
 # 使用标准 sensor_msgs/BatteryState 兼容字段
 float32 battery_voltage          # 电压 [V]

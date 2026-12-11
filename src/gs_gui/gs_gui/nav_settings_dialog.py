@@ -61,7 +61,7 @@ class NavSettingsDialog(QDialog):
         # ==================== 说明 ====================
         info_label = QLabel(
             "配置集群导航与按机架自适应目标到达判定参数。\n\n"
-            "• 机架自适应默认阈值: 差分无人船 0.80m | 飞行球 1.50m | 仿生海豚 2.80m | 巨型飞艇 8.00m\n"
+            "• 机架自适应默认阈值: 差分无人船 0.80m | 飞行球 1.50m | 仿生海豚 2.80m | 巨型飞艇 15.00m\n"
             "• 切换阈值: 中间航点的提前切换距离 (平滑导航)\n"
             "• 平滑导航: 中间航点提前切换，避免减速停止"
         )
@@ -81,7 +81,7 @@ class NavSettingsDialog(QDialog):
             "  • usv_diff (0.6m 无人船): XY=0.80m\n"
             "  • flying_sphere (1.8m 飞行球): XY=1.50m, Z=0.80m\n"
             "  • bionic_dolphin (5.0m 仿生海豚): XY=2.80m, Z=1.20m\n"
-            "  • bionic_airship (28.0m 巨型飞艇): XY=8.00m, Z=2.50m\n"
+            "  • bionic_airship (28.0m 巨型飞艇): XY=15.00m, Z=8.00m\n"
             "取消勾选可手动指定统一的覆盖米数。"
         )
         self.auto_airframe_checkbox.stateChanged.connect(self._on_auto_airframe_changed)

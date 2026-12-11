@@ -13,11 +13,15 @@ from typing import Dict, Optional, Tuple
 import numpy as np
 import rclpy
 from common_interfaces.msg import FleetNeighborPoses, NavigationFeedback, NavigationGoal, NavigationResult
-from geometry_msgs.msg import PoseStamped, TwistStamped
+from geometry_msgs.msg import PoseStamped, TwistStamped, Vector3Stamped
 try:
     from mavros_msgs.msg import PositionTarget
 except ImportError:
     PositionTarget = None
+try:
+    from px4_msgs.msg import AirspeedValidated
+except ImportError:
+    AirspeedValidated = None
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.parameter import Parameter
@@ -32,6 +36,7 @@ from .hetero_3d import (
     ACTION_DIM_DOLPHIN_6D,
     LoadedHetero3DPolicy,
     NeighborState3D,
+    OnlineWindEstimator3D,
     build_hetero_3d_observation,
     compute_virtual_lookahead_3d,
     encode_roll_trigger_cue,
@@ -200,6 +205,82 @@ def _quat_to_yaw(msg: PoseStamped) -> float:
     siny_cosp = 2.0 * (q.w * q.z + q.x * q.y)
     cosy_cosp = 1.0 - 2.0 * (q.y * q.y + q.z * q.z)
     return math.atan2(siny_cosp, cosy_cosp)
+
+
+def _govern_airship_speed_and_crab(
+    v_fwd: float,
+    omega_z: float,
+    *,
+    cur_dist_xy: float,
+    he_virt: float,
+    yaw: float,
+    vx: float,
+    vy: float,
+    sep_now: float,
+    wind_est_world: Tuple[float, float, float],
+    v_cruise: float,
+    v_max: float,
+) -> Tuple[float, float]:
+    """28m 仿生飞艇空速-地速解耦节能调速器与强侧风零侧滑蟹行锁定。
+
+    PX4 `TrajectorySetpoint.velocity` 为地速设定值 V_g，而气动推力/舵效/立方能耗由空速 V_a = V_g - W_fwd 决定：
+    1) 顺风保舵底速：W_fwd > 0 时保证 V_g >= W_fwd + va_min_steer，杜绝 PX4 断油失舵导致顺风绕大圈；
+    2) 经济空速调度：逆风 V_a* ≈ 1.5*W_head、横风 V_a* ≈ 1.35*|W_lat|、顺风 V_a* ≈ 4.5~7.5 m/s、无风 11.5 m/s，
+       并按 V_g = V_a + W_fwd 换算地速上限，消除逆风 80% 高油门过驱耗电；
+    3) 强侧风末端零侧滑蟹行锁定（±50°）：使合地速矢量直指目标圆心。
+    """
+    he_abs_air = abs(he_virt)
+    cos_align = max(0.0, math.cos(min(he_abs_air, math.pi * 0.5)))
+    turn_factor = 0.42 + 0.58 * (cos_align ** 5)
+
+    # 95m 起平滑减速进近（兼顾效率与到点稳定性）
+    dist_norm = min(1.0, max(0.0, (cur_dist_xy - 25.0) / 70.0))
+    dist_factor = 0.48 + 0.52 * (dist_norm ** 1.4)
+    avoid_factor = 0.65 if sep_now < 2.4 else 1.0
+
+    w_fwd_est = float(wind_est_world[0]) * math.cos(yaw) + float(wind_est_world[1]) * math.sin(yaw)
+    w_lat_est = -float(wind_est_world[0]) * math.sin(yaw) + float(wind_est_world[1]) * math.cos(yaw)
+    w_head = max(0.0, -w_fwd_est)
+    w_tail = max(0.0, w_fwd_est)
+
+    # 维持 X 尾翼充沛气动舵效的最小空速底线
+    va_min_steer = 3.2 if sep_now < 1.8 else 5.5
+
+    # 分风况经济空速目标（功耗-效率-舵效甜蜜点）
+    if w_tail > 1.0:
+        va_eco = max(8.5, 1.30 * abs(w_lat_est))
+    else:
+        va_eco = max(14.0, 1.5 * w_head, 1.35 * abs(w_lat_est))
+    va_upper = min(float(v_max), max(float(v_cruise), 1.5 * w_head))
+    va_eco = min(va_upper, va_eco)
+
+    va_cap = max(va_min_steer, va_eco * min(turn_factor, dist_factor, avoid_factor))
+    # 逆风时保障至少 5.5 m/s 正向地速余量，防止逆风进近慢爬或失舵绕圈
+    if w_head > 0.5:
+        va_cap = max(va_cap, min(va_upper, w_head + 5.5))
+
+    # 空速域 -> PX4 地速设定值域换算 (V_g = V_a + W_fwd)
+    vg_floor = min(float(v_max), max(4.5, w_tail + va_min_steer))
+    vg_cap = max(vg_floor, min(float(v_max), va_cap + w_fwd_est))
+    v_fwd_out = max(vg_floor, min(vg_cap, float(v_fwd)))
+
+    omega_out = float(omega_z)
+    if cur_dist_xy < 140.0 and sep_now >= 2.2:
+        v_act_xy = math.hypot(vx, vy)
+        he_eff = he_virt
+        if v_act_xy > 2.5 and he_abs_air < 1.2:
+            vel_yaw = math.atan2(vy, vx)
+            drift_angle = math.atan2(math.sin(vel_yaw - yaw), math.cos(vel_yaw - yaw))
+            crab_comp = max(-0.87, min(0.87, -drift_angle))
+            he_eff = math.atan2(math.sin(he_virt + crab_comp), math.cos(he_virt + crab_comp))
+        if abs(he_eff) > 0.03:
+            omega_lock = max(-0.78, min(0.78, 1.6 * he_eff))
+            if he_eff > 0.0:
+                omega_out = max(omega_out, omega_lock)
+            else:
+                omega_out = min(omega_out, omega_lock)
+
+    return v_fwd_out, omega_out
 
 
 def _quat_to_roll(msg: PoseStamped) -> float:
@@ -937,9 +1018,43 @@ class PolicyInferenceNode(Node):
         self.create_subscription(TwistStamped, 'velocity_controller/final_cmd', self._final_cmd_twist_callback, qos_best_effort)
         if PositionTarget is not None:
             self.create_subscription(PositionTarget, 'setpoint_raw/local', self._final_cmd_callback, qos_best_effort)
+        if AirspeedValidated is not None:
+            self.create_subscription(AirspeedValidated, 'fmu/out/airspeed_validated', self._airspeed_callback, qos_best_effort)
         self.create_subscription(FleetNeighborPoses, 'apf/neighbors', self._fleet_neighbors_callback, qos_best_effort)
 
         self._action_pub = self.create_publisher(TwistStamped, 'rl_policy/cmd_vel', qos_best_effort)
+        self._hold_action_pub = self.create_publisher(TwistStamped, 'rl_policy/hold_cmd_vel', qos_best_effort)
+        self._wind_est_pub = self.create_publisher(Vector3Stamped, 'rl_policy/wind_estimate', qos_reliable)
+        self._wind_estimator_3d: Optional[OnlineWindEstimator3D] = (
+            OnlineWindEstimator3D(self._policy.spec) if self._is_hetero_3d else None
+        )
+        self._wind_est_last_mono: Optional[float] = None
+        self._last_wind_est_world: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+        self._measured_airspeed_mps: Optional[float] = None
+        self._measured_airspeed_mono: float = 0.0
+
+        # 28m 仿生飞艇专职智能风场驻留 RL 模型（与主巡航模型分层解耦，自动发现同目录 bionic_airship_hold_rl_policy.pt）
+        self._hold_policy_3d: Optional[LoadedHetero3DPolicy] = None
+        self._hold_anchor_enu: Optional[Tuple[float, float, float]] = None
+        self._hold_anchor_mono: float = 0.0
+        self._last_hold_cmd_3d: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+        self._hold_active_logged: bool = False
+        if self._is_hetero_3d and self._policy.spec.vehicle_type == 'bionic_airship':
+            hold_candidate = os.path.join(os.path.dirname(resolved_path), 'bionic_airship_hold_rl_policy.pt')
+            if os.path.isfile(hold_candidate):
+                try:
+                    import torch
+                    hold_ckpt = torch.load(hold_candidate, map_location='cpu', weights_only=False)
+                    self._hold_policy_3d = load_hetero_3d_policy(
+                        hold_ckpt, device=device, vehicle_type_override='bionic_airship'
+                    )
+                    self.get_logger().info(
+                        f'Loaded bionic_airship smart station-keeping RL policy: {hold_candidate} '
+                        f'(ego_dim={self._hold_policy_3d.ego_dim}, obs_dim={self._hold_policy_3d.obs_dim})'
+                    )
+                except Exception as exc:
+                    self.get_logger().warn(f'Failed to load airship hold RL policy ({hold_candidate}): {exc}')
+        self.create_subscription(PoseStamped, 'airship/loiter_anchor', self._hold_anchor_callback, qos_best_effort)
 
         # Publish encounter-type index so log_collector can record it.
         self._encounter_type_pub = self.create_publisher(Int8, 'rl_policy/encounter_type', qos_best_effort)
@@ -977,6 +1092,8 @@ class PolicyInferenceNode(Node):
                 'reach_z': float(sp.reach_z),
                 'v_cruise': float(sp.v_cruise),
             }
+            model_info_dict['ego_dim'] = int(self._policy.ego_dim)
+            model_info_dict['uses_wind_obs'] = bool(self._policy.uses_wind_obs)
         if step_match:
             model_info_dict['checkpoint_step'] = int(step_match.group(1))
         if hasattr(self._policy, 'obs_dim'):
@@ -2187,6 +2304,10 @@ class PolicyInferenceNode(Node):
                         roll_done=False,
                     )
 
+        # 机载在线三维风场估计（已在 _publish_action 入口统一刷新并发布到 rl_policy/wind_estimate）
+        wind_est_world = self._last_wind_est_world
+
+        use_wind_obs = bool(self._policy.uses_wind_obs)
         obs_3d = build_hetero_3d_observation(
             spec=self._policy.spec,
             pos=(px, py, pz),
@@ -2200,6 +2321,8 @@ class PolicyInferenceNode(Node):
             max_neighbors=self._policy.max_neighbors,
             ego_id=self._usv_id,
             roll_trigger_cue=roll_trigger_cue,
+            wind_est_world=wind_est_world,
+            include_wind=use_wind_obs,
         )
 
         act = self._policy.predict(obs_3d)
@@ -2239,6 +2362,8 @@ class PolicyInferenceNode(Node):
                     max_neighbors=self._policy.max_neighbors,
                     ego_id=self._usv_id,
                     roll_trigger_cue=roll_trigger_cue,
+                    wind_est_world=wind_est_world,
+                    include_wind=use_wind_obs,
                 )
                 act = self._policy.predict(obs_3d)
                 self.get_logger().info(
@@ -2263,6 +2388,8 @@ class PolicyInferenceNode(Node):
                     max_neighbors=self._policy.max_neighbors,
                     ego_id=self._usv_id,
                     roll_trigger_cue=0.0,
+                    wind_est_world=wind_est_world,
+                    include_wind=use_wind_obs,
                 )
                 act = self._policy.predict(obs_3d)
                 self.get_logger().warn(
@@ -2340,21 +2467,32 @@ class PolicyInferenceNode(Node):
             actual_omega=omega,
         )
 
-        # 28m 高速飞艇速度-转弯半径耦合调速器：
-        # 仅在直线无障碍长直道全力 60 km/h (16.67 m/s) 巡航；
-        # 入弯 / 大航向误差 / 近距目标 / 避让会遇时自动平滑降速（最低 4.2 m/s），大幅缩小转弯半径以精准切入目标圈！
+        # 28m 仿生飞艇动作语义适配：
+        # - 新版能耗最优 RL 模型 (action_semantics='airspeed_eco') 已在训练中学会全风况最优空速、零侧滑蟹行与避让收高，
+        #   直接按物理 1:1 关系 V_g = V_a_RL + W_fwd 换算为 PX4 地速设定值，不再用规则截断覆盖 RL 决策；
+        # - 旧版模型回退 _govern_airship_speed_and_crab 保持向后兼容。
         if self._policy.spec.vehicle_type == 'bionic_airship':
-            he_abs_air = abs(he_virt)
-            cos_align = max(0.0, math.cos(min(he_abs_air, math.pi * 0.5)))
-            # 航向对准因子：|he|=0° -> 1.0 (全力 16.67m/s); |he|=45° -> 0.62; |he|>=90° -> 0.25 (~4.2m/s 紧凑过弯)
-            turn_speed_factor = 0.25 + 0.75 * (cos_align ** 2)
-            # 近距目标收速因子：距目标 < 85m 时逐步收速至 ~0.35 * v_cruise (~5.8m/s) 防止高速冲过 8m 目标圈
-            dist_factor = min(1.0, max(0.32, cur_dist_xy / 85.0))
-            # 避让安全收速因子：有近距邻机 (min_sep < 2.4) 时主动降速至 0.60 * v_cruise
-            sep_now = float(obs_3d[14])
-            avoid_factor = 0.60 if sep_now < 2.4 else 1.0
-            v_governed_cap = float(eff_spec.v_cruise) * min(turn_speed_factor, dist_factor, avoid_factor)
-            v_fwd = min(v_fwd, max(4.0, v_governed_cap))
+            action_sem = str(self._policy.checkpoint_meta.get('action_semantics', '')).strip().lower()
+            if action_sem == 'airspeed_eco':
+                w_fwd_est = float(wind_est_world[0]) * math.cos(yaw) + float(wind_est_world[1]) * math.sin(yaw)
+                w_tail = max(0.0, w_fwd_est)
+                va_min_guard = 3.2 if float(obs_3d[14]) < 1.8 else 4.5
+                vg_floor = min(float(eff_spec.v_max), max(3.5, w_tail + va_min_guard))
+                v_fwd = float(np.clip(float(v_fwd) + w_fwd_est, vg_floor, float(eff_spec.v_max)))
+            else:
+                v_fwd, omega_z = _govern_airship_speed_and_crab(
+                    v_fwd,
+                    omega_z,
+                    cur_dist_xy=cur_dist_xy,
+                    he_virt=he_virt,
+                    yaw=yaw,
+                    vx=vx,
+                    vy=vy,
+                    sep_now=float(obs_3d[14]),
+                    wind_est_world=wind_est_world,
+                    v_cruise=float(eff_spec.v_cruise),
+                    v_max=float(eff_spec.v_max),
+                )
 
         if not self._first_action_logged:
             self.get_logger().info(
@@ -2420,15 +2558,171 @@ class PolicyInferenceNode(Node):
                 trace_item['roll_trigger_cue'] = round(float(roll_trigger_cue), 4)
             self._policy_trace.write(trace_item)
 
+    def _airspeed_callback(self, msg):
+        """接收 PX4 头部空速计解算的真实空速 (fmu/out/airspeed_validated)。"""
+        tas = float(getattr(msg, 'true_airspeed_m_s', float('nan')))
+        ias = float(getattr(msg, 'indicated_airspeed_m_s', float('nan')))
+        sensor_ok = bool(getattr(msg, 'airspeed_sensor_measurement_valid', False))
+        selected_idx = int(getattr(msg, 'selected_airspeed_index', -1))
+        val = tas if math.isfinite(tas) else ias
+        if (sensor_ok or selected_idx >= 1) and math.isfinite(val) and -30.0 <= val <= 45.0:
+            self._measured_airspeed_mps = val
+            self._measured_airspeed_mono = time.monotonic()
+
+    def _update_and_publish_wind_estimate(self) -> Tuple[float, float, float]:
+        """全时段机载在线三维风场估计与发布（覆盖起飞/待命盘旋/航点巡航，优先融合头部空速计真值）。"""
+        if self._wind_estimator_3d is None or self._pose_msg is None or self._velocity_msg is None:
+            return self._last_wind_est_world
+        now_mono = time.monotonic()
+        dt_w = (
+            1.0 / max(1.0, float(self._publish_rate))
+            if self._wind_est_last_mono is None
+            else max(0.01, min(0.5, now_mono - self._wind_est_last_mono))
+        )
+        self._wind_est_last_mono = now_mono
+
+        yaw = _quat_to_yaw(self._pose_msg)
+        vx = float(self._velocity_msg.twist.linear.x)
+        vy = float(self._velocity_msg.twist.linear.y)
+        vz = float(self._velocity_msg.twist.linear.z)
+        omega = float(self._velocity_msg.twist.angular.z)
+        spd_xy = math.hypot(vx, vy)
+
+        # 航点巡航时使用 RL 上一帧动作；待命盘旋/起飞时优先使用 velocity_controller/final_cmd，回退到当前前向地速
+        if self._route_goal is not None and len(self._last_published_cmd_3d) >= 2:
+            cmd_v_fwd = float(self._last_published_cmd_3d[0])
+            cmd_vz = float(self._last_published_cmd_3d[1])
+        elif self._final_cmd_msg is not None and hasattr(self._final_cmd_msg, 'twist'):
+            cmd_v_fwd = float(self._final_cmd_msg.twist.linear.x)
+            cmd_vz = float(self._final_cmd_msg.twist.linear.z)
+        else:
+            cmd_v_fwd = max(0.0, vx * math.cos(yaw) + vy * math.sin(yaw))
+            cmd_vz = vz
+
+        measured_as = (
+            self._measured_airspeed_mps
+            if (self._measured_airspeed_mps is not None and (now_mono - self._measured_airspeed_mono) <= 1.5)
+            else None
+        )
+        pz = float(self._pose_msg.pose.position.z)
+        is_in_flight = (spd_xy > 0.6) or (pz > 2.0) or (self._route_goal is not None)
+        wind_est = self._wind_estimator_3d.update(
+            dt=dt_w,
+            yaw=yaw,
+            vel_world=(vx, vy, vz),
+            omega=omega,
+            cmd_v_fwd=cmd_v_fwd,
+            cmd_vz=cmd_vz,
+            active=is_in_flight,
+            measured_airspeed=measured_as,
+        )
+        self._last_wind_est_world = wind_est
+
+        w_msg = Vector3Stamped()
+        w_msg.header.stamp = self.get_clock().now().to_msg()
+        w_msg.header.frame_id = 'map'
+        w_msg.vector.x = float(wind_est[0])
+        w_msg.vector.y = float(wind_est[1])
+        w_msg.vector.z = float(wind_est[2])
+        self._wind_est_pub.publish(w_msg)
+        return wind_est
+
+    def _hold_anchor_callback(self, msg: PoseStamped):
+        """接收飞艇空中待命驻留锚点 (ENU)，驱动专职风场驻留 RL 推理。"""
+        ax = float(msg.pose.position.x)
+        ay = float(msg.pose.position.y)
+        az = float(msg.pose.position.z)
+        if math.isfinite(ax) and math.isfinite(ay) and math.isfinite(az):
+            self._hold_anchor_enu = (ax, ay, az)
+            self._hold_anchor_mono = time.monotonic()
+
+    def _publish_airship_hold_action(self) -> bool:
+        """28m 飞艇专职智能风场驻留 RL 推理（全风况自适应节能悬停 + 6 邻机立体避让）。"""
+        if (
+            self._hold_policy_3d is None
+            or self._pose_msg is None
+            or self._velocity_msg is None
+            or self._hold_anchor_enu is None
+        ):
+            return False
+        if (time.monotonic() - self._hold_anchor_mono) > 1.0:
+            self._hold_active_logged = False
+            return False
+
+        px = float(self._pose_msg.pose.position.x)
+        py = float(self._pose_msg.pose.position.y)
+        pz = float(self._pose_msg.pose.position.z)
+        yaw = _quat_to_yaw(self._pose_msg)
+        vx = float(self._velocity_msg.twist.linear.x)
+        vy = float(self._velocity_msg.twist.linear.y)
+        vz = float(self._velocity_msg.twist.linear.z)
+        omega = float(self._velocity_msg.twist.angular.z)
+        neighbors_3d = list(self._neighbor_states_3d.values())
+        anchor = self._hold_anchor_enu
+
+        obs_hold = build_hetero_3d_observation(
+            spec=self._hold_policy_3d.spec,
+            pos=(px, py, pz),
+            yaw=yaw,
+            vel_world=(vx, vy, vz),
+            omega=omega,
+            route_start=anchor,
+            route_goal=anchor,
+            prev_cmd=self._last_hold_cmd_3d,
+            neighbors=neighbors_3d,
+            max_neighbors=self._hold_policy_3d.max_neighbors,
+            ego_id=self._usv_id,
+            wind_est_world=self._last_wind_est_world,
+            include_wind=bool(self._hold_policy_3d.uses_wind_obs),
+        )
+        act = self._hold_policy_3d.predict(obs_hold)
+        is_ground_vel = (
+            str(self._hold_policy_3d.checkpoint_meta.get('action_semantics', '')).strip().lower() == 'ground_velocity'
+        )
+        if is_ground_vel:
+            v_cmd = float(np.clip(float(act[0]), -1.5, 6.0))
+            omega_enu = float(np.clip(float(act[2]), -0.42, 0.42))
+            frame_id = 'base_link_3d_hold_gnd'
+        else:
+            v_cmd = float(np.clip(float(act[0]), 0.0, float(self._hold_policy_3d.spec.v_max)))
+            omega_enu = float(np.clip(float(act[2]), -float(self._hold_policy_3d.spec.omega_max), float(self._hold_policy_3d.spec.omega_max)))
+            frame_id = 'base_link_3d_hold'
+        vz_enu = float(np.clip(float(act[1]), -float(self._hold_policy_3d.spec.vz_max), float(self._hold_policy_3d.spec.vz_max)))
+        # 零偏航死区：抑制神经网络微小偏航残差触发 PX4 偏航积分器把单侧电机拉满
+        if abs(omega_enu) < 0.06:
+            omega_enu = 0.0
+        self._last_hold_cmd_3d = (v_cmd, vz_enu, omega_enu)
+
+        cmd_msg = TwistStamped()
+        cmd_msg.header.stamp = self.get_clock().now().to_msg()
+        cmd_msg.header.frame_id = frame_id
+        cmd_msg.twist.linear.x = v_cmd
+        cmd_msg.twist.linear.z = vz_enu
+        cmd_msg.twist.angular.z = omega_enu
+        self._hold_action_pub.publish(cmd_msg)
+
+        if not self._hold_active_logged:
+            self._hold_active_logged = True
+            self.get_logger().info(
+                f'🧠 启用飞艇智能风场驻留 RL 策略 (anchor=({anchor[0]:.1f}, {anchor[1]:.1f}, {anchor[2]:.1f}), '
+                f'wind=({self._last_wind_est_world[0]:.1f}, {self._last_wind_est_world[1]:.1f}) m/s)'
+            )
+        return True
+
     def _publish_action(self):
         self._maybe_enable_controller_param()
         self._refresh_direct_peer_fallback()
+        if self._is_hetero_3d:
+            self._update_and_publish_wind_estimate()
         navigation_status = self._navigation_input_status()
         if navigation_status['reason'] is not None:
             if self._active_goal_id is not None or self._navigation_terminal_reason is not None:
                 self._publish_navigation_stop(navigation_status)
+            if self._is_hetero_3d and self._publish_airship_hold_action():
+                return
             self._maybe_log_waiting_for_observation()
             return
+        self._hold_active_logged = False
         if self._navigation_guard_reason is not None:
             self.get_logger().info('Navigation inputs fresh; resuming policy inference')
             self._navigation_guard_reason = None

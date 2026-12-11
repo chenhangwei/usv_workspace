@@ -20,6 +20,10 @@ from rclpy.qos import QoSProfile, QoSReliabilityPolicy, QoSHistoryPolicy, QoSDur
 from std_msgs.msg import Bool, Float32, String
 from geometry_msgs.msg import Point, PoseStamped, TwistStamped
 from common_interfaces.msg import UsvStatus
+try:
+    from common_interfaces.msg import AirshipEnvelopeStatus
+except ImportError:
+    AirshipEnvelopeStatus = None
 import psutil
 import time
 import json
@@ -30,6 +34,8 @@ from collections import deque
 from px4_msgs.msg import (
     VehicleStatus,
     VehicleLocalPosition,
+    VehicleGlobalPosition,
+    SensorGps,
     BatteryStatus,
     VehicleAttitude,
     FailsafeFlags,    # 已修复：添加了 reserved0 字段以匹配 184 字节
@@ -175,6 +181,30 @@ class UsvStatusPx4Node(Node):
             self.local_position_callback,
             qos_px4
         )
+
+        self.global_position_sub = self.create_subscription(
+            VehicleGlobalPosition,
+            'fmu/out/vehicle_global_position',
+            self.global_position_callback,
+            qos_px4
+        )
+
+        self.sensor_gps_sub = self.create_subscription(
+            SensorGps,
+            'fmu/out/sensor_gps',
+            self.sensor_gps_callback,
+            qos_px4
+        )
+
+        # 仅飞艇机架订阅气囊气压状态话题，其他机架零开销
+        self.envelope_status_sub = None
+        if self.vehicle_type in ('bionic_airship', 'airship') and AirshipEnvelopeStatus is not None:
+            self.envelope_status_sub = self.create_subscription(
+                AirshipEnvelopeStatus,
+                'airship/envelope_status',
+                self.envelope_status_callback,
+                qos_reliable
+            )
         
         self.attitude_sub = self.create_subscription(
             VehicleAttitude,
@@ -235,6 +265,9 @@ class UsvStatusPx4Node(Node):
         self.vehicle_status = None
         self.battery_status = None
         self.local_position = None
+        self.global_position = None
+        self.sensor_gps = None
+        self.envelope_status = None
         self.attitude = None
         self.failsafe_flags = None    # 已启用
         self.estimator_status_flags = None  # 传感器健康状态
@@ -255,6 +288,9 @@ class UsvStatusPx4Node(Node):
         self.last_status_time = 0.0
         self.last_battery_time = 0.0
         self.last_position_time = 0.0
+        self.last_global_pos_time = 0.0
+        self.last_gps_time = 0.0
+        self.last_envelope_time = 0.0
         self.last_attitude_time = 0.0
         self.last_failsafe_time = 0.0
         
@@ -352,6 +388,21 @@ class UsvStatusPx4Node(Node):
         """姿态回调"""
         self.attitude = msg
         self.last_attitude_time = time.time()
+
+    def global_position_callback(self, msg: VehicleGlobalPosition):
+        """PX4 融合全球位置回调 (WGS84 经纬高 AMSL)"""
+        self.global_position = msg
+        self.last_global_pos_time = time.time()
+
+    def sensor_gps_callback(self, msg: SensorGps):
+        """PX4 原始 GNSS 状态回调 (定位类型、卫星数、精度)"""
+        self.sensor_gps = msg
+        self.last_gps_time = time.time()
+
+    def envelope_status_callback(self, msg):
+        """飞艇气囊气压与升降稳压状态回调（仅 bionic_airship）"""
+        self.envelope_status = msg
+        self.last_envelope_time = time.time()
 
     def failsafe_flags_callback(self, msg: FailsafeFlags):
         """失控保护标志回调 - 提供详细的预检和安全状态"""
@@ -602,6 +653,57 @@ class UsvStatusPx4Node(Node):
             
             # 高度
             msg.altitude_relative = float(-self.local_position.z) + self.spawn_offset_z
+
+            # EKF2 局部参考原点 (WGS84)
+            if bool(getattr(self.local_position, 'xy_global', False)):
+                ref_lat = float(getattr(self.local_position, 'ref_lat', 0.0))
+                ref_lon = float(getattr(self.local_position, 'ref_lon', 0.0))
+                ref_alt = float(getattr(self.local_position, 'ref_alt', 0.0))
+                if math.isfinite(ref_lat) and math.isfinite(ref_lon) and (abs(ref_lat) > 1e-6 or abs(ref_lon) > 1e-6):
+                    msg.ref_lat = ref_lat
+                    msg.ref_lon = ref_lon
+                    msg.ref_alt = ref_alt if math.isfinite(ref_alt) else 0.0
+                    msg.ref_origin_valid = True
+
+        # 融合全球定位 (WGS84 经纬高 AMSL)
+        if self.global_position is not None and (current_time - self.last_global_pos_time) < 3.0:
+            gp = self.global_position
+            if bool(getattr(gp, 'lat_lon_valid', False)):
+                msg.latitude = float(gp.lat)
+                msg.longitude = float(gp.lon)
+                msg.global_position_valid = True
+            if bool(getattr(gp, 'alt_valid', False)) and math.isfinite(float(gp.alt)):
+                msg.altitude_amsl = float(gp.alt)
+            if math.isfinite(float(getattr(gp, 'eph', 0.0))):
+                msg.gps_eph = float(gp.eph)
+            if math.isfinite(float(getattr(gp, 'epv', 0.0))):
+                msg.gps_epv = float(gp.epv)
+
+        if self.sensor_gps is not None and (current_time - self.last_gps_time) < 3.0:
+            sg = self.sensor_gps
+            msg.gps_fix_type = int(getattr(sg, 'fix_type', 0))
+            msg.gps_satellites_used = int(getattr(sg, 'satellites_used', 0))
+            if not msg.global_position_valid and msg.gps_fix_type >= 2:
+                msg.latitude = float(getattr(sg, 'latitude_deg', 0.0))
+                msg.longitude = float(getattr(sg, 'longitude_deg', 0.0))
+                msg.global_position_valid = True
+            if msg.altitude_amsl == 0.0 and msg.gps_fix_type >= 3:
+                msg.altitude_amsl = float(getattr(sg, 'altitude_msl_m', 0.0))
+
+        # 飞艇气囊气压摘要 (仅 bionic_airship 有效)
+        if (
+            self.vehicle_type in ('bionic_airship', 'airship')
+            and self.envelope_status is not None
+            and (current_time - self.last_envelope_time) < 3.0
+        ):
+            es = self.envelope_status
+            msg.envelope_pressure_valid = bool(getattr(es, 'sensor_valid', False))
+            msg.envelope_diff_pressure_pa = float(getattr(es, 'differential_pressure_pa', 0.0))
+            msg.envelope_pressure_state = int(getattr(es, 'pressure_state', 0))
+            msg.max_safe_climb_speed = float(getattr(es, 'max_safe_climb_speed', 0.0))
+            msg.max_safe_descent_speed = float(getattr(es, 'max_safe_descent_speed', 0.0))
+        else:
+            msg.envelope_pressure_valid = False
         
         # 姿态信息
         if self.attitude is not None:

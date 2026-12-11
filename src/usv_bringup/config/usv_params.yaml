@@ -75,6 +75,27 @@ mavros:
   ros__parameters:
     dummy_param: true
 
+# 28m 仿生飞艇专属：外部恒压系统实时压强只读接入与升降速度/变化率(dvz/dt)耦合参数
+# 注意：恒压系统位于本系统外部，本节点仅只读接收其当前压强值，不输出任何风机/阀门控制指令
+"/**/airship_pressure_node":
+  ros__parameters:
+    enable_envelope_pressure_sensor: true
+    sensor_source: 'auto'            # auto / topic / serial / px4_diff
+    external_pressure_topic: 'airship/external_pressure_pa'
+    pressure_serial_port: '/dev/ttyUSB2'
+    pressure_baud_rate: 115200
+    publish_rate: 10.0
+    envelope_target_pa: 800.0        # 外部恒压系统标称基准压强 (Pa)
+    envelope_warn_low_pa: 650.0      # 低压预警阈值 (Pa)
+    envelope_crit_low_pa: 450.0      # 危急低压（禁降+限推力，防推进器支臂耷拉打坏气囊）
+    envelope_warn_high_pa: 950.0     # 高压预警阈值 (Pa)
+    envelope_crit_high_pa: 1100.0    # 危急高压（禁止继续爬升，防涨破气囊）
+    envelope_emergency_descend_pa: 1200.0  # 极限超压微降泄压阈值 (Pa)
+    envelope_nom_climb_speed: 0.80   # 囊压平稳时最大爬升速度 (m/s)
+    envelope_nom_descent_speed: 0.60 # 囊压平稳时最大下降速度 (m/s)
+    envelope_nom_climb_accel: 0.16   # 标称爬升速度变化率上限 (m/s^2)
+    envelope_nom_descent_accel: 0.12 # 标称下降速度变化率上限 (m/s^2)
+
 # =============================================================================
 # 辅助功能模块参数
 # =============================================================================
@@ -108,6 +129,8 @@ mavros:
   ros__parameters:
     sound_types: ['gaga101', 'gaga102', 'gaga103', 'gaga104']
     moon_type: 'moon101'
+    default_volume: 0.85
+    enable_maneuver_fx: true
     min_play_interval: 2
     max_play_interval: 10
     min_play_count: 1

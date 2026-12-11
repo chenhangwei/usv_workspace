@@ -399,9 +399,11 @@ class CommandProcessor:
             return 'exclude_cluster'
         elif msg_lower.startswith('include_cluster:'):
             return 'include_cluster'
+        elif msg_lower.startswith('{') and any(k in msg_lower for k in ('"target": "sound"', '"target":"sound"', '"sound_type"', '"volume"', '"chorus"')):
+            return 'sound'
         elif msg_lower.startswith('{') and any(k in msg_lower for k in ('"effect"', '"palette"', '"led"')):
             return 'led'
-        elif "sound" in msg_lower:
+        elif "sound" in msg_lower or msg_lower == 'mute':
             return 'sound'
         elif (
             "led" in msg_lower

@@ -59,6 +59,7 @@ from gs_gui.usv_fleet_launcher_optimized import UsvFleetLauncher
 from gs_gui.mission_queue_manager import MissionQueueManager
 from gs_gui.mission_queue_widget import MissionQueueWidget
 from gs_gui.choreographer_widget import ChoreographerWidget
+from gs_gui.airship_waypoint_widget import AirshipWaypointWidget
 
 
 class ElasticPanelWindow(QDialog):
@@ -423,6 +424,19 @@ class MainWindow(QMainWindow):
         self.choreographer_widget.status_message.connect(self.ui_utils.append_info)
         self.right_tab_widget.addTab(self.choreographer_widget, "🎭 编舞")
 
+        # 初始化飞艇专属 QGC 经纬高定点航点规划与离线三维地形管理面板
+        self.airship_waypoint_widget = AirshipWaypointWidget(
+            get_usv_list_func=lambda: self.list_manager.usv_online_list,
+            send_global_goal_func=self._dispatch_airship_global_waypoint,
+            stop_vehicle_func=lambda uid: self.ros_signal.hold_command.emit([uid]),
+            arm_vehicle_func=lambda uid: self.ros_signal.arm_command.emit([uid]),
+            takeoff_vehicle_func=lambda uid, alt: self.ros_signal.takeoff_command.emit({'usv_ids': [uid], 'altitude': float(alt)}),
+        )
+        self.airship_waypoint_widget.status_message.connect(self.ui_utils.append_info)
+        self.airship_waypoint_widget.terrain_overlay_changed.connect(self._on_airship_terrain_overlay_toggled)
+        self.airship_waypoint_widget.preview_waypoints_changed.connect(self._on_airship_qgc_preview_changed)
+        self.right_tab_widget.addTab(self.airship_waypoint_widget, "🎈 飞艇航点")
+
         # 初始化电子围栏管理器
         self.geofence_manager = GeofenceManager(
             self.ros_signal,
@@ -551,6 +565,11 @@ class MainWindow(QMainWindow):
         # 编队状态更新信号
         self.ros_signal.formation_status_update.connect(self._handle_formation_status_update)
 
+        # 飞艇 QGC 连续航点推进信号与在线飞艇列表同步
+        if hasattr(self, 'airship_waypoint_widget'):
+            self.ros_signal.navigation_result.connect(self.airship_waypoint_widget.on_navigation_result)
+            self.ros_signal.receive_state_list.connect(lambda _lst: self.airship_waypoint_widget.refresh_airship_list())
+
     def on_area_center_updated(self, offset_dict):
         """处理 Area Center 更新信号"""
         self.current_area_offset = offset_dict
@@ -574,6 +593,35 @@ class MainWindow(QMainWindow):
                 )
                 if hasattr(self.usv_plot_window, 'canvas'):
                     self.usv_plot_window.canvas.draw_idle()
+
+    def _dispatch_airship_global_waypoint(self, **kwargs) -> bool:
+        """飞艇专属：通过 ROS 信号线程安全发送 QGC 经纬高航点至 GroundStationNode。"""
+        try:
+            self.ros_signal.airship_global_waypoint_command.emit(dict(kwargs))
+            return True
+        except Exception as exc:
+            self.ui_utils.append_warning(f"下发飞艇经纬高航点失败: {exc}")
+            return False
+
+    def _on_airship_terrain_overlay_toggled(self, enabled: bool):
+        """飞艇专属：开关 3D 态势画布上的离线三维地形与高塔/铁塔叠加渲染。"""
+        if hasattr(self, 'usv_plot_window') and self.usv_plot_window:
+            canvas3d = getattr(self.usv_plot_window, 'canvas_3d', None)
+            if canvas3d is not None:
+                canvas3d.set_airship_terrain_overlay(
+                    enabled,
+                    self.airship_waypoint_widget.terrain if hasattr(self, 'airship_waypoint_widget') else None,
+                )
+
+    def _on_airship_qgc_preview_changed(self, pts: list):
+        """飞艇专属：将 QGC 经纬高连续航线同步到主界面 3D 与 2D 态势画布完整预览。"""
+        if hasattr(self, 'usv_plot_window') and self.usv_plot_window:
+            if hasattr(self.usv_plot_window, 'set_airship_qgc_waypoints'):
+                self.usv_plot_window.set_airship_qgc_waypoints(pts)
+            else:
+                canvas3d = getattr(self.usv_plot_window, 'canvas_3d', None)
+                if canvas3d is not None:
+                    canvas3d.set_airship_qgc_waypoints(pts)
 
     def _handle_plot_send_3d_target(self, payload: dict):
         """处理来自 3D/2D 态势主界面的三维目标下发请求"""
@@ -836,6 +884,48 @@ class MainWindow(QMainWindow):
         self.action_led_infection_mode.setCheckable(True)
         self.action_led_infection_mode.setChecked(False)  # 默认关闭
         led_menu.addAction(self.action_led_infection_mode)
+
+        # 声音设置菜单（集群时空声场 + 音量控制）
+        self.menu_sound = self.ui.menubar.addMenu("声音设置")
+        sound_menu = self.menu_sound
+        self.action_sound_random = QAction("🔊 随机自然鸣叫", self)
+        self.action_sound_random.triggered.connect(lambda: self.command_handler.sound_start())
+        sound_menu.addAction(self.action_sound_random)
+
+        self.action_sound_chorus = QAction("🎼 集群和弦齐鸣 (同步)", self)
+        self.action_sound_chorus.triggered.connect(lambda: self.command_handler.sound_chorus())
+        sound_menu.addAction(self.action_sound_chorus)
+
+        self.action_sound_domino = QAction("🌊 多米诺声浪接力", self)
+        self.action_sound_domino.triggered.connect(lambda: self.command_handler.sound_domino_wave())
+        sound_menu.addAction(self.action_sound_domino)
+
+        self.action_sound_spatial = QAction("📡 3D 空间声浪", self)
+        self.action_sound_spatial.triggered.connect(lambda: self.command_handler.sound_spatial_wave())
+        sound_menu.addAction(self.action_sound_spatial)
+
+        self.action_sound_dolphin = QAction("🐬 海豚欢呼 (单次)", self)
+        self.action_sound_dolphin.triggered.connect(lambda: self.command_handler.sound_play_once('synth_dolphin'))
+        sound_menu.addAction(self.action_sound_dolphin)
+
+        sound_menu.addSeparator()
+        self.menu_sound_vol = sound_menu.addMenu("🔊 音量调节")
+        self.action_sound_vol_30 = QAction("🔈 30% 柔和", self)
+        self.action_sound_vol_30.triggered.connect(lambda: self.command_handler.sound_set_volume(0.3))
+        self.menu_sound_vol.addAction(self.action_sound_vol_30)
+
+        self.action_sound_vol_60 = QAction("🔉 60% 标准", self)
+        self.action_sound_vol_60.triggered.connect(lambda: self.command_handler.sound_set_volume(0.6))
+        self.menu_sound_vol.addAction(self.action_sound_vol_60)
+
+        self.action_sound_vol_100 = QAction("🔊 100% 满音量", self)
+        self.action_sound_vol_100.triggered.connect(lambda: self.command_handler.sound_set_volume(1.0))
+        self.menu_sound_vol.addAction(self.action_sound_vol_100)
+
+        sound_menu.addSeparator()
+        self.action_sound_stop = QAction("🔇 全部静音", self)
+        self.action_sound_stop.triggered.connect(lambda: self.command_handler.sound_stop())
+        sound_menu.addAction(self.action_sound_stop)
         
         # 编队控制菜单
         self.menu_formation = self.ui.menubar.addMenu("编队控制(&F)")
@@ -2429,6 +2519,8 @@ For any security inquiries, please contact the USV Team.
             ('menu_usv', 'menu_usv'),
             ('menu_coord', 'menu_coord'),
             ('menu_led', 'menu_led'),
+            ('menu_sound', 'menu_sound'),
+            ('menu_sound_vol', 'menu_sound_vol'),
             ('menu_formation', 'menu_formation'),
             ('formation_type_menu', 'menu_formation_type'),
             ('menu_tools', 'menu_tools'),
@@ -2451,6 +2543,15 @@ For any security inquiries, please contact the USV Team.
             ('action_launch_usv_fleet', 'act_launch_fleet'),
             ('action_set_area_offset', 'act_area_offset'),
             ('action_led_infection_mode', 'act_led_infection'),
+            ('action_sound_random', 'act_sound_random'),
+            ('action_sound_chorus', 'act_sound_chorus'),
+            ('action_sound_domino', 'act_sound_domino'),
+            ('action_sound_spatial', 'act_sound_spatial'),
+            ('action_sound_dolphin', 'act_sound_dolphin'),
+            ('action_sound_vol_30', 'act_sound_vol_30'),
+            ('action_sound_vol_60', 'act_sound_vol_60'),
+            ('action_sound_vol_100', 'act_sound_vol_100'),
+            ('action_sound_stop', 'act_sound_stop'),
             ('action_start_formation', 'act_start_formation'),
             ('action_stop_formation', 'act_stop_formation'),
             ('action_formation_v', 'act_fmt_v'),
@@ -4071,7 +4172,7 @@ For any security inquiries, please contact the USV Team.
                 self,
                 "设置到达阈值 (输入 0 恢复机架自适应默认)",
                 "请输入到达阈值（米，输入 0.00 恢复按机架尺度自动匹配）\n"
-                "机架默认：无人船 0.80m | 飞行球 1.50m | 仿生海豚 2.80m | 巨型飞艇 8.00m",
+                "机架默认：无人船 0.80m | 飞行球 1.50m | 仿生海豚 2.80m | 巨型飞艇 15.00m",
                 value=default_val,
                 min=0.0,
                 max=100.0,
@@ -4572,6 +4673,7 @@ def main(argv=None):
     ros_signal.cluster_target_point_command.connect(node.set_cluster_target_point_callback)
     ros_signal.departed_target_point_command.connect(node.set_departed_target_point_callback)
     ros_signal.single_target_point_command.connect(node.set_single_target_point_callback)
+    ros_signal.airship_global_waypoint_command.connect(node.send_airship_global_waypoint_callback)
     ros_signal.cluster_pause_request.connect(node.pause_cluster_task_callback)
     ros_signal.cluster_resume_request.connect(node.resume_cluster_task_callback)
     ros_signal.cluster_stop_request.connect(node.stop_cluster_task_callback)

@@ -223,6 +223,7 @@ class UsvManager:
         self.led_pubs: Dict[str, Any] = {}
         self._led_state_subs: Dict[str, Any] = {}
         self.sound_pubs: Dict[str, Any] = {}
+        self._sound_state_subs: Dict[str, Any] = {}
         self.action_pubs: Dict[str, Any] = {}
         self.navigation_goal_pubs: Dict[str, Any] = {}
         self.clear_target_pubs: Dict[str, Any] = {}  # 清除目标点发布器
@@ -468,6 +469,18 @@ class UsvManager:
                 self.qos_reliable,
             )
 
+        # 声音时空声场发布器与状态回传订阅器 (RELIABLE QoS)
+        self.sound_pubs[usv_id] = self.node.create_publisher(
+            String, f'{prefix}/gs_sound_command', self.qos_reliable
+        )
+        if hasattr(self.node, 'handle_sound_state_feedback'):
+            self._sound_state_subs[usv_id] = self.node.create_subscription(
+                String,
+                f'{prefix}/sound_state',
+                lambda msg, uid=usv_id: self.node.handle_sound_state_feedback(uid, msg),
+                self.qos_reliable,
+            )
+
     def remove_usv_namespace(self, namespace: str):
         """
         移除 USV 命名空间
@@ -522,11 +535,14 @@ class UsvManager:
             self.velocity_goal_tolerance_pubs,
             self.velocity_switch_tolerance_pubs,
             self.led_pubs,
+            self.sound_pubs,
         ):
             if usv_id in pub_dict:
                 self.node.destroy_publisher(pub_dict.pop(usv_id))
         if usv_id in self._led_state_subs:
             self.node.destroy_subscription(self._led_state_subs.pop(usv_id))
+        if usv_id in self._sound_state_subs:
+            self.node.destroy_subscription(self._sound_state_subs.pop(usv_id))
         
         # 移除状态
         del self._usv_status[usv_id]

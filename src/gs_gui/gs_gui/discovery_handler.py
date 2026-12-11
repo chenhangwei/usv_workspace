@@ -8,6 +8,9 @@ USV 发现处理模块
 """
 
 import json
+import math
+import time
+from geometry_msgs.msg import Vector3Stamped
 from rcl_interfaces.msg import Log
 from std_msgs.msg import String
 from common_interfaces.msg import UsvStatus
@@ -57,6 +60,7 @@ class DiscoveryHandler:
         self._nav_ack_subs = {}
         self._telemetry_status_subs = {}
         self._flight_state_subs = {}
+        self._wind_estimate_subs = {}
         
         # 预探测订阅列表（用于触发 Zenoh 桥接）
         self._probe_subs = []
@@ -210,9 +214,10 @@ class DiscoveryHandler:
             # 订阅该 USV 的 usv_state（通过 Zenoh 桥接的远程 USV）
             self._subscribe_usv_state(usv_id)
 
-            # 订阅异构机型元数据（vehicle_type / platform_mode）与起降保护状态
+            # 订阅异构机型元数据（vehicle_type / platform_mode）、起降保护状态与在线风估计
             self._subscribe_telemetry_status(usv_id)
             self._subscribe_flight_state(usv_id)
+            self._subscribe_wind_estimate(usv_id)
 
             # 订阅导航反馈/结果/应答（用于任务推进与停止 step_timeout 重发）
             self._subscribe_navigation_topics(usv_id)
@@ -279,6 +284,43 @@ class DiscoveryHandler:
             10
         )
         self._flight_state_subs[usv_id] = sub
+
+    def _subscribe_wind_estimate(self, usv_id: str):
+        """订阅 USV 的 rl_policy/wind_estimate 话题，实时同步 ENU 三维环境风速估计"""
+        if usv_id in self._wind_estimate_subs:
+            return
+        topic = f"/{usv_id}/rl_policy/wind_estimate"
+        qos_reliable = QoSProfile(depth=10, reliability=QoSReliabilityPolicy.RELIABLE)
+        sub = self.node.create_subscription(
+            Vector3Stamped,
+            topic,
+            lambda msg, uid=usv_id: self._wind_estimate_callback(msg, uid),
+            qos_reliable,
+        )
+        self._wind_estimate_subs[usv_id] = sub
+
+    def _wind_estimate_callback(self, msg: Vector3Stamped, usv_id: str):
+        """缓存机载在线风估计（ENU m/s）到 USV 状态字典供态势图风矢量渲染使用"""
+        try:
+            wx = float(msg.vector.x)
+            wy = float(msg.vector.y)
+            wz = float(msg.vector.z)
+            if not (math.isfinite(wx) and math.isfinite(wy) and math.isfinite(wz)):
+                return
+            speed = math.hypot(wx, wy)
+            dir_deg = math.degrees(math.atan2(wy, wx)) % 360.0
+            st = self._usv_states.get(usv_id)
+            if isinstance(st, dict):
+                st['wind_estimate'] = {
+                    'wx': wx,
+                    'wy': wy,
+                    'wz': wz,
+                    'speed': speed,
+                    'dir_deg': dir_deg,
+                    'stamp': time.monotonic(),
+                }
+        except Exception:
+            pass
 
     def _apply_flight_meta(self, usv_id: str, data: dict):
         """将机载上报的起降高度、动作与电机保护锁止标记同步到地面站缓存"""
@@ -369,6 +411,17 @@ class DiscoveryHandler:
                         st['reach_z_threshold'] = rz
             except Exception:
                 pass
+        if isinstance(st, dict):
+            for k in (
+                'terrain_avoidance_enabled',
+                'terrain_avoidance_active',
+                'terrain_orbit_climb',
+                'terrain_obstacle_label',
+                'terrain_min_safe_alt_amsl',
+                'envelope_pressure_control_enabled',
+            ):
+                if k in data:
+                    st[k] = data[k]
 
     def _flight_state_callback(self, msg: String, usv_id: str):
         """解析 flight_state JSON"""
@@ -391,8 +444,8 @@ class DiscoveryHandler:
                     self._usv_states[usv_id]['vehicle_type'] = vt
                 # 动态对齐实际机架的自适应到点阈值与安全半径，覆盖 usv_fleet.yaml 异构预设残留
                 _VT_REACH_DEFAULTS = {
-                    'bionic_airship': (8.0, 2.5, 17.5),
-                    'airship': (8.0, 2.5, 17.5),
+                    'bionic_airship': (15.0, 8.0, 17.5),
+                    'airship': (15.0, 8.0, 17.5),
                     'bionic_dolphin': (2.8, 1.2, 3.125),
                     'dolphin': (2.8, 1.2, 3.125),
                     'flying_sphere': (1.5, 0.8, 1.125),
@@ -523,6 +576,27 @@ class DiscoveryHandler:
         state['landed'] = msg.landed
         state['failsafe'] = msg.failsafe
         state['altitude_relative'] = msg.altitude_relative
+        state['altitude_amsl'] = float(getattr(msg, 'altitude_amsl', 0.0))
+
+        # GNSS 全球定位与 EKF2 参考原点
+        state['latitude'] = float(getattr(msg, 'latitude', 0.0))
+        state['longitude'] = float(getattr(msg, 'longitude', 0.0))
+        state['global_position_valid'] = bool(getattr(msg, 'global_position_valid', False))
+        state['ref_lat'] = float(getattr(msg, 'ref_lat', 0.0))
+        state['ref_lon'] = float(getattr(msg, 'ref_lon', 0.0))
+        state['ref_alt'] = float(getattr(msg, 'ref_alt', 0.0))
+        state['ref_origin_valid'] = bool(getattr(msg, 'ref_origin_valid', False))
+        state['gps_fix_type'] = int(getattr(msg, 'gps_fix_type', 0))
+        state['gps_satellites_used'] = int(getattr(msg, 'gps_satellites_used', 0))
+        state['gps_eph'] = float(getattr(msg, 'gps_eph', 0.0))
+        state['gps_epv'] = float(getattr(msg, 'gps_epv', 0.0))
+
+        # 飞艇气囊气压摘要（仅 bionic_airship 有效）
+        state['envelope_pressure_valid'] = bool(getattr(msg, 'envelope_pressure_valid', False))
+        state['envelope_diff_pressure_pa'] = float(getattr(msg, 'envelope_diff_pressure_pa', 0.0))
+        state['envelope_pressure_state'] = int(getattr(msg, 'envelope_pressure_state', 0))
+        state['max_safe_climb_speed'] = float(getattr(msg, 'max_safe_climb_speed', 0.0))
+        state['max_safe_descent_speed'] = float(getattr(msg, 'max_safe_descent_speed', 0.0))
         
         # 引导模式状态 (PX4 的 OFFBOARD 模式对应 MAVROS 的 GUIDED 模式)
         # nav_state == 14 表示 OFFBOARD/GUIDED 模式

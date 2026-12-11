@@ -37,4 +37,13 @@ float32 timeout                        # 超时时间(秒)
 # 约定：<=0 表示不指定，由 USV 使用本地默认参数。
 float32 reach_xy_threshold
 float32 reach_z_threshold
+
+# ==================== 全球经纬高航点扩展 (QGC 式定点飞行，可选) ====================
+# 当 use_global_position=true 时，飞艇按 (target_lat, target_lon, target_alt_amsl) 结合自身 EKF 原点精确转换
+bool use_global_position               # 是否使用 WGS84 经纬高目标
+float64 target_lat                     # 目标纬度 [deg]
+float64 target_lon                     # 目标经度 [deg]
+float32 target_alt_amsl                # 目标海拔高度 AMSL [m]
+bool enable_terrain_avoidance          # 是否启用飞艇三维地形/铁塔高度避障（仅飞艇机架生效）
+
 builtin_interfaces/Time timestamp      # 发送时间戳

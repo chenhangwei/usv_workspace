@@ -179,6 +179,23 @@ def generate_launch_description():
     spawn_offset_x_arg = DeclareLaunchArgument('spawn_offset_x', default_value='0.0', description='世界出生点 X 偏移 (ENU, m)')
     spawn_offset_y_arg = DeclareLaunchArgument('spawn_offset_y', default_value='0.0', description='世界出生点 Y 偏移 (ENU, m)')
     spawn_offset_z_arg = DeclareLaunchArgument('spawn_offset_z', default_value='0.0', description='世界出生点 Z 偏移 (ENU, m)')
+    airship_wind_est_x_arg = DeclareLaunchArgument('airship_wind_est_x', default_value='0.0', description='飞艇风场估计 ENU X (m/s)')
+    airship_wind_est_y_arg = DeclareLaunchArgument('airship_wind_est_y', default_value='0.0', description='飞艇风场估计 ENU Y (m/s)')
+    enable_airship_pressure_arg = DeclareLaunchArgument(
+        'enable_airship_pressure',
+        default_value='true',
+        description='飞艇专属：是否启用气囊气压监测与升降速率-囊压耦合稳压（非飞艇机架自动关闭）'
+    )
+    enable_airship_terrain_avoidance_arg = DeclareLaunchArgument(
+        'enable_airship_terrain_avoidance',
+        default_value='true',
+        description='飞艇专属：是否启用基于卫星坐标与离线三维地图的飞行过程高度避障（非飞艇机架自动关闭）'
+    )
+    airship_pressure_source_arg = DeclareLaunchArgument(
+        'airship_pressure_source',
+        default_value='auto',
+        description='外部恒压系统压强只读数据源: auto / topic / serial / px4_diff'
+    )
 
     # RL 导航与策略推理参数（按 vehicle_type 自动选择对应配置，可显式覆盖）
     nav_mode_arg = DeclareLaunchArgument(
@@ -257,6 +274,11 @@ def generate_launch_description():
     spawn_offset_x = LaunchConfiguration('spawn_offset_x')
     spawn_offset_y = LaunchConfiguration('spawn_offset_y')
     spawn_offset_z = LaunchConfiguration('spawn_offset_z')
+    airship_wind_est_x = LaunchConfiguration('airship_wind_est_x')
+    airship_wind_est_y = LaunchConfiguration('airship_wind_est_y')
+    enable_airship_pressure = LaunchConfiguration('enable_airship_pressure')
+    enable_airship_terrain_avoidance = LaunchConfiguration('enable_airship_terrain_avoidance')
+    airship_pressure_source = LaunchConfiguration('airship_pressure_source')
     nav_mode = LaunchConfiguration('nav_mode')
     rl_policy_enabled = LaunchConfiguration('rl_policy_enabled')
     rl_policy_model = LaunchConfiguration('rl_policy_model')
@@ -435,12 +457,17 @@ def generate_launch_description():
                 'spawn_offset_x': spawn_offset_x,
                 'spawn_offset_y': spawn_offset_y,
                 'spawn_offset_z': spawn_offset_z,
+                'airship_wind_est_x': airship_wind_est_x,
+                'airship_wind_est_y': airship_wind_est_y,
+                'enable_envelope_pressure_control': enable_airship_pressure,
+                'enable_terrain_avoidance': enable_airship_terrain_avoidance,
             },
         ],
         remappings=[
             # PX4 话题映射到命名空间 (注意：PX4 v1.15+ 使用 vehicle_status_v1)
             ('/fmu/out/vehicle_status_v1', 'fmu/out/vehicle_status_v1'),
             ('/fmu/out/vehicle_local_position', 'fmu/out/vehicle_local_position'),
+            ('/fmu/out/vehicle_global_position', 'fmu/out/vehicle_global_position'),
             ('/fmu/in/trajectory_setpoint', 'fmu/in/trajectory_setpoint'),
             ('/fmu/in/trajectory_setpoint6dof', 'fmu/in/trajectory_setpoint6dof'),
             ('/fmu/in/vehicle_command', 'fmu/in/vehicle_command'),
@@ -489,6 +516,8 @@ def generate_launch_description():
             # 注意：PX4 v1.15+ 使用 vehicle_status_v1
             ('/fmu/out/vehicle_status_v1', 'fmu/out/vehicle_status_v1'),
             ('/fmu/out/vehicle_local_position', 'fmu/out/vehicle_local_position'),
+            ('/fmu/out/vehicle_global_position', 'fmu/out/vehicle_global_position'),
+            ('/fmu/out/sensor_gps', 'fmu/out/sensor_gps'),
             ('/fmu/out/battery_status', 'fmu/out/battery_status'),
             ('/fmu/out/vehicle_attitude', 'fmu/out/vehicle_attitude'),
             # 失控保护标志（PX4 默认发布，包含预检信息）
@@ -706,6 +735,34 @@ def generate_launch_description():
             )
         ]
 
+    # 飞艇专属气囊气压监测节点：仅在 vehicle_type 为 bionic_airship / airship 且开关开启时启动
+    is_airship_pressure_condition = PythonExpression([
+        "'", vehicle_type, "'.strip().lower() in ('bionic_airship', 'airship') "
+        "and '", enable_airship_pressure, "'.strip().lower() in ('1', 'true', 'yes', 'on')"
+    ])
+    airship_pressure_node = Node(
+        package='usv_drivers',
+        executable='airship_pressure_node',
+        name='airship_pressure_node',
+        namespace=namespace,
+        output='screen',
+        parameters=[
+            param_file,
+            {
+                'usv_id': namespace,
+                'vehicle_type': vehicle_type,
+                'enable_envelope_pressure_sensor': enable_airship_pressure,
+                'sensor_source': airship_pressure_source,
+            },
+        ],
+        remappings=[
+            ('/fmu/out/vehicle_local_position', 'fmu/out/vehicle_local_position'),
+            ('/fmu/out/differential_pressure', 'fmu/out/differential_pressure'),
+            ('/fmu/out/vehicle_air_data', 'fmu/out/vehicle_air_data'),
+        ],
+        condition=IfCondition(is_airship_pressure_condition),
+    )
+
     log_collector_node = Node(
         package='usv_control',
         executable='log_collector',
@@ -739,6 +796,7 @@ def generate_launch_description():
             usv_sound_node,
             usv_head_action_node,
             usv_fan_node,
+            airship_pressure_node,
             log_collector_node,
             OpaqueFunction(function=_build_rl_policy_node),
         ]
@@ -765,6 +823,11 @@ def generate_launch_description():
         spawn_offset_x_arg,
         spawn_offset_y_arg,
         spawn_offset_z_arg,
+        airship_wind_est_x_arg,
+        airship_wind_est_y_arg,
+        enable_airship_pressure_arg,
+        enable_airship_terrain_avoidance_arg,
+        airship_pressure_source_arg,
         nav_mode_arg,
         rl_policy_enabled_arg,
         rl_policy_model_arg,

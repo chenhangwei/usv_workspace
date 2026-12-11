@@ -65,8 +65,8 @@ _configure_matplotlib_cjk_fonts()
 # 彻底摆脱 WSLg / Linux 无彩色 Emoji 字体导致的方框乱码问题
 # =====================================================================
 AIRFRAME_REACH_FALLBACK = {
-    'bionic_airship': 8.0,
-    'airship': 8.0,
+    'bionic_airship': 15.0,
+    'airship': 15.0,
     'bionic_dolphin': 2.8,
     'dolphin': 2.8,
     'flying_sphere': 1.5,
@@ -77,6 +77,87 @@ AIRFRAME_REACH_FALLBACK = {
     'usv_boat': 0.8,
     'usv': 0.8,
 }
+
+
+def wind_speed_color_hex(speed_mps: float) -> str:
+    """按蒲福风级返回风矢量配色：微风浅青 / 3级绿 / 4级琥珀黄 / 5级+橙红。"""
+    s = float(speed_mps)
+    if s >= 8.0:
+        return '#FF7043'
+    if s >= 5.5:
+        return '#FFCA28'
+    if s >= 3.4:
+        return '#66BB6A'
+    return '#26C6DA'
+
+
+def extract_battery_status(usv: dict):
+    """提取载具电量百分比 (0~100 或 None)、显示文案与分级配色。"""
+    if not isinstance(usv, dict):
+        return None, '--%', '#90A4AE'
+    raw = usv.get('battery_percentage', None)
+    try:
+        pct = float(raw) if raw is not None else -1.0
+    except (TypeError, ValueError):
+        pct = -1.0
+    if not (0.0 <= pct <= 100.0) or (pct <= 0.0 and float(usv.get('battery_voltage', 0.0) or 0.0) <= 0.1):
+        return None, '--%', '#90A4AE'
+    if pct >= 50.0:
+        col = '#00E676'
+    elif pct >= 20.0:
+        col = '#FFB300'
+    else:
+        col = '#FF5252'
+    return pct, f'{pct:.0f}%', col
+
+
+def draw_qt_battery_icon(painter: QPainter, x: float, cy: float, pct, color_hex: str):
+    """在 3D 设备标识内绘制纯矢量电池图标（外框 + 正极帽 + 动态电格，总宽 17px，高 9px）。"""
+    bw, bh = 14.0, 9.0
+    by = cy - bh * 0.5
+    col = QColor(color_hex)
+    painter.save()
+    painter.setPen(QPen(col, 1.1))
+    painter.setBrush(Qt.NoBrush)
+    painter.drawRoundedRect(QRectF(x, by, bw, bh), 1.6, 1.6)
+    # 右侧正极小凸点
+    painter.setPen(Qt.NoPen)
+    painter.setBrush(QBrush(col))
+    painter.drawRoundedRect(QRectF(x + bw + 0.6, cy - 2.3, 2.0, 4.6), 0.7, 0.7)
+    # 内部电量填充条
+    if pct is not None:
+        ratio = max(0.0, min(1.0, float(pct) / 100.0))
+        fill_w = max(1.5, (bw - 3.6) * ratio) if ratio > 0.0 else 0.0
+        if fill_w > 0.0:
+            painter.drawRoundedRect(QRectF(x + 1.8, by + 1.8, fill_w, bh - 3.6), 0.8, 0.8)
+    painter.restore()
+
+
+def extract_fresh_wind_estimate(usv: dict, max_age_s: float = 3.5):
+    """提取载具实时在线风场估计字典；静风 (<0.25 m/s) 或超时则返回 None。"""
+    if not isinstance(usv, dict):
+        return None
+    we = usv.get('wind_estimate')
+    if not isinstance(we, dict):
+        return None
+    stamp = we.get('stamp')
+    if stamp is not None:
+        try:
+            if (time.monotonic() - float(stamp)) > max_age_s:
+                return None
+        except Exception:
+            return None
+    try:
+        wx = float(we.get('wx', 0.0))
+        wy = float(we.get('wy', 0.0))
+        wz = float(we.get('wz', 0.0))
+    except Exception:
+        return None
+    speed = hypot(wx, wy)
+    if speed < 0.25:
+        return None
+    dir_deg = degrees(atan2(wy, wx)) % 360.0
+    return {'wx': wx, 'wy': wy, 'wz': wz, 'speed': speed, 'dir_deg': dir_deg}
 
 
 def resolve_usv_reach_xy_m(usv: dict, nav_target: dict = None) -> float:
@@ -743,6 +824,107 @@ class Usv3DCanvas(QWidget):
         self._projected_usvs = []     # [{'id', 'sx', 'sy', 'depth', 'usv'}]
         self._is_dark = True
         self._auto_fitted_once = False
+        self._show_airship_terrain_overlay = False
+        self._airship_terrain_manager = None
+        self._airship_qgc_waypoints = []
+
+    def set_airship_terrain_overlay(self, enabled: bool, terrain_manager=None):
+        """飞艇专属：开关 3D 离线地形高程网格与高塔/铁塔渲染（非飞艇场景默认关闭）。"""
+        self._show_airship_terrain_overlay = bool(enabled)
+        if terrain_manager is not None:
+            self._airship_terrain_manager = terrain_manager
+        self.update()
+
+    def set_airship_qgc_waypoints(self, pts: list):
+        """飞艇专属：设置 QGC 经纬高航点转换后的局部 ENU 预览点列，并自动缩放全景以完整显示。"""
+        self._airship_qgc_waypoints = list(pts or [])
+        if self._airship_qgc_waypoints:
+            self.fit_scene()
+        else:
+            self.update()
+
+    def _draw_airship_terrain_and_towers(self, painter: QPainter, online_usvs: list, cam_basis):
+        """飞艇专属：在 3D 画布绘制离线山体地形线框与高塔/铁塔警示立柱。"""
+        if not self._show_airship_terrain_overlay or self._airship_terrain_manager is None:
+            return
+        # 查找带有有效 EKF 原点的飞艇作为地理坐标锚点
+        ref_airship = None
+        for u in online_usvs:
+            vt = str(u.get('vehicle_type', '') or '').strip().lower()
+            if vt in ('bionic_airship', 'airship') and u.get('ref_origin_valid'):
+                ref_airship = u
+                break
+        if ref_airship is None:
+            return
+
+        from common_utils.geo_utils import GeoUtils
+        rlat = float(ref_airship['ref_lat'])
+        rlon = float(ref_airship['ref_lon'])
+        ralt = float(ref_airship['ref_alt'])
+        tm = self._airship_terrain_manager
+
+        # 1) 绘制以视图焦点为中心的轻量山体地形起伏网格 (7x7 网格线，兼顾帧率)
+        span = max(120.0, min(1200.0, self.distance * 1.4))
+        n_grid = 7
+        xs = np.linspace(self.center[0] - span, self.center[0] + span, n_grid)
+        ys = np.linspace(self.center[1] - span, self.center[1] + span, n_grid)
+        grid_pts = [[None] * n_grid for _ in range(n_grid)]
+        any_dem = False
+        for i, xv in enumerate(xs):
+            for j, yv in enumerate(ys):
+                g_pt = GeoUtils.xyz_to_gps(float(xv), float(yv), 0.0, rlat, rlon, ralt)
+                elev = tm.get_ground_elevation_amsl(g_pt['lat'], g_pt['lon'])
+                if elev is not None:
+                    any_dem = True
+                    grid_pts[i][j] = (float(xv), float(yv), float(elev) - ralt)
+        if any_dem:
+            painter.setPen(QPen(QColor(76, 175, 80, 145), 1.1))
+            for i in range(n_grid):
+                for j in range(n_grid):
+                    p0 = grid_pts[i][j]
+                    if p0 is None:
+                        continue
+                    if i + 1 < n_grid and grid_pts[i + 1][j] is not None:
+                        self._draw_segment_3d(painter, p0, grid_pts[i + 1][j], cam_basis)
+                    if j + 1 < n_grid and grid_pts[i][j + 1] is not None:
+                        self._draw_segment_3d(painter, p0, grid_pts[i][j + 1], cam_basis)
+
+        # 2) 绘制高塔 / 铁塔立体红色警示柱（直接读取内存缓存，避免 3D 刷新高频读写 SQLite）
+        for ob in getattr(tm, '_point_obstacles', ()):
+            b_xyz = GeoUtils.gps_to_xyz(ob.lat, ob.lon, ob.base_alt_amsl, rlat, rlon, ralt)
+            t_xyz = GeoUtils.gps_to_xyz(ob.lat, ob.lon, ob.top_alt_amsl, rlat, rlon, ralt)
+            if hypot(b_xyz['x'] - self.center[0], b_xyz['y'] - self.center[1]) > 5000.0:
+                continue
+            p_base = self.project_point((b_xyz['x'], b_xyz['y'], b_xyz['z']), cam_basis)
+            p_top = self.project_point((t_xyz['x'], t_xyz['y'], t_xyz['z']), cam_basis)
+            if p_base and p_top:
+                painter.setPen(QPen(QColor("#FF5252"), 2.4))
+                painter.drawLine(QPointF(p_base[0], p_base[1]), QPointF(p_top[0], p_top[1]))
+                painter.setBrush(QBrush(QColor("#FF5252")))
+                painter.drawEllipse(QPointF(p_top[0], p_top[1]), 4.0, 4.0)
+                painter.setFont(QFont("DejaVu Sans", 8, QFont.Bold))
+                painter.setPen(QPen(QColor("#FF8A80"), 1.0))
+                painter.drawText(QPointF(p_top[0] + 6, p_top[1] - 4), f"🗼{ob.name} ({ob.top_alt_amsl:.0f}m)")
+
+    def _draw_airship_qgc_waypoints(self, painter: QPainter, cam_basis):
+        """飞艇专属：在 3D 画布叠加绘制 QGC 连续经纬高航点折线与序号标记。"""
+        pts = self._airship_qgc_waypoints
+        if not pts:
+            return
+        painter.save()
+        painter.setPen(QPen(QColor("#00E5FF"), 2.0, Qt.DashLine))
+        for i in range(len(pts) - 1):
+            a, b = pts[i], pts[i + 1]
+            self._draw_segment_3d(painter, (a['x'], a['y'], a['z']), (b['x'], b['y'], b['z']), cam_basis)
+        for pt in pts:
+            pr = self.project_point((pt['x'], pt['y'], pt['z']), cam_basis)
+            if pr:
+                painter.setPen(QPen(QColor("#00E5FF"), 1.6))
+                painter.setBrush(QBrush(QColor(0, 229, 255, 190)))
+                painter.drawEllipse(QPointF(pr[0], pr[1]), 4.5, 4.5)
+                painter.setFont(QFont("DejaVu Sans", 8, QFont.Bold))
+                painter.drawText(QPointF(pr[0] + 6, pr[1] - 4), str(pt.get('name', 'WP')))
+        painter.restore()
 
     def set_dark_mode(self, is_dark: bool):
         self._is_dark = bool(is_dark)
@@ -866,7 +1048,8 @@ class Usv3DCanvas(QWidget):
         maxs = arr.max(axis=0)
         self.center = 0.5 * (mins + maxs)
         span = float(np.linalg.norm(maxs - mins))
-        self.distance = max(14.0, min(800.0, span * 1.35 + 8.0))
+        # 放宽相机最大视距至 50 km，确保远距飞艇经纬高规划航线可在主界面完整显示
+        self.distance = max(14.0, min(50000.0, span * 1.45 + 12.0))
         self.update()
 
     def _collect_scene_points(self):
@@ -881,6 +1064,8 @@ class Usv3DCanvas(QWidget):
             for it in items:
                 p = it.get('pos', (0.0, 0.0, 0.0))
                 pts.append((p[0], p[1], p[2] if len(p) > 2 else 0.0))
+        for pt in (getattr(self, '_airship_qgc_waypoints', None) or []):
+            pts.append((float(pt.get('x', 0.0)), float(pt.get('y', 0.0)), float(pt.get('z', 0.0))))
         for u in (self.host.get_usv_list_func() or []):
             if not u.get('connected', False):
                 continue
@@ -1225,7 +1410,11 @@ class Usv3DCanvas(QWidget):
                 painter.setFont(QFont("DejaVu Sans", 8))
                 painter.drawText(QPointF(pa[0] + 8, pa[1] + 12), "AreaCenter")
 
-        # 4. 绘制三维预览航线 (Preview Trails)
+        # 4. 绘制飞艇专属离线三维地形/高塔与 QGC 经纬高预览航线
+        self._draw_airship_terrain_and_towers(painter, online_usvs, cam_basis)
+        self._draw_airship_qgc_waypoints(painter, cam_basis)
+
+        # 5. 绘制三维预览航线 (Preview Trails)
         if getattr(self.host, 'show_preview', True) and getattr(self.host, 'preview_trails', None):
             for uid, points in self.host.preview_trails.items():
                 if not points:
@@ -1445,6 +1634,8 @@ class Usv3DCanvas(QWidget):
                     painter.drawEllipse(QRectF(p_u[0] - glow_r, p_u[1] - glow_r, glow_r * 2.0, glow_r * 2.0))
 
             self._draw_vehicle_3d(painter, usv, color_hex, is_sel, is_leader, cam_basis)
+            if getattr(self.host, 'show_wind_arrows', True):
+                self._draw_wind_arrows_3d(painter, usv, cam_basis)
             if p_u:
                 self._projected_usvs.append({
                     'id': uid,
@@ -1453,6 +1644,13 @@ class Usv3DCanvas(QWidget):
                     'depth': depth,
                     'usv': usv,
                 })
+                wind_3d_lbl = (
+                    extract_fresh_wind_estimate(usv)
+                    if getattr(self.host, 'show_wind_arrows', True)
+                    else None
+                )
+                wind_box_h = 17
+                wind_gap = 3
                 tag_top_y = p_u[1] - 28
                 if getattr(self.host, 'show_labels', True):
                     pos = usv.get('position', {}) or {}
@@ -1499,12 +1697,18 @@ class Usv3DCanvas(QWidget):
                         _i18n_t(" · [让位]", " · [Yield]") if bool(usv.get('yielding_active', False)) else ""
                     )
                     tag_text = f"{vt_prefix} {uid}{alt_tag}{spd_tag}{roll_tag_3d}"
+                    batt_pct_3d, batt_str_3d, batt_col_3d = extract_battery_status(usv)
                     painter.setFont(QFont("DejaVu Sans", 9, QFont.Bold))
                     fm = painter.fontMetrics()
-                    tw = fm.horizontalAdvance(tag_text) + 14
+                    text_w = fm.horizontalAdvance(tag_text)
+                    batt_txt_w = fm.horizontalAdvance(batt_str_3d)
+                    batt_icon_w = 17.0
+                    batt_gap = 6.0
+                    pad_x = 7.0
+                    tw = pad_x + text_w + batt_gap + batt_icon_w + 3.0 + batt_txt_w + pad_x
                     th = 20
                     bx = p_u[0] - tw * 0.5
-                    by = p_u[1] - 30
+                    by = (p_u[1] - 30 - wind_box_h - wind_gap) if wind_3d_lbl is not None else (p_u[1] - 30)
                     tag_top_y = by
                     bg_c = (
                         QColor(8, 44, 62, 232) if (is_rolling_lbl and roll_dir_lbl >= 0) else (
@@ -1527,7 +1731,53 @@ class Usv3DCanvas(QWidget):
                         QColor("#FFD700") if is_leader else QColor("#ECF0F1")
                     )
                     painter.setPen(txt_c)
-                    painter.drawText(QRectF(bx, by, tw, th), Qt.AlignCenter, tag_text)
+                    painter.drawText(QRectF(bx + pad_x, by, text_w, th), Qt.AlignVCenter | Qt.AlignLeft, tag_text)
+                    batt_x = bx + pad_x + text_w + batt_gap
+                    draw_qt_battery_icon(painter, batt_x, by + th * 0.5, batt_pct_3d, batt_col_3d)
+                    painter.setPen(QColor(batt_col_3d))
+                    painter.drawText(
+                        QRectF(batt_x + batt_icon_w + 3.0, by, batt_txt_w + 2.0, th),
+                        Qt.AlignVCenter | Qt.AlignLeft,
+                        batt_str_3d,
+                    )
+
+                    if wind_3d_lbl is not None:
+                        w_spd_3d = wind_3d_lbl['speed']
+                        w_col_3d = QColor(wind_speed_color_hex(w_spd_3d))
+                        w_lbl_3d = _i18n_t(
+                            f"风 {w_spd_3d:.1f}m/s {wind_3d_lbl['dir_deg']:.0f}°",
+                            f"W {w_spd_3d:.1f}m/s {wind_3d_lbl['dir_deg']:.0f}°",
+                        )
+                        painter.setFont(QFont("DejaVu Sans", 8, QFont.Bold))
+                        fm_w = painter.fontMetrics()
+                        w_tw = fm_w.horizontalAdvance(w_lbl_3d) + 10
+                        w_bx = p_u[0] - w_tw * 0.5
+                        w_by = by + th + wind_gap
+                        w_bg = QColor(12, 24, 34, 205) if self._is_dark else QColor(255, 255, 255, 220)
+                        painter.setBrush(QBrush(w_bg))
+                        painter.setPen(QPen(w_col_3d, 1.1))
+                        painter.drawRoundedRect(QRectF(w_bx, w_by, w_tw, wind_box_h), 4, 4)
+                        painter.setPen(QPen(w_col_3d if self._is_dark else QColor(25, 35, 45)))
+                        painter.drawText(QRectF(w_bx, w_by, w_tw, wind_box_h), Qt.AlignCenter, w_lbl_3d)
+                elif wind_3d_lbl is not None:
+                    w_spd_3d = wind_3d_lbl['speed']
+                    w_col_3d = QColor(wind_speed_color_hex(w_spd_3d))
+                    w_lbl_3d = _i18n_t(
+                        f"风 {w_spd_3d:.1f}m/s {wind_3d_lbl['dir_deg']:.0f}°",
+                        f"W {w_spd_3d:.1f}m/s {wind_3d_lbl['dir_deg']:.0f}°",
+                    )
+                    painter.setFont(QFont("DejaVu Sans", 8, QFont.Bold))
+                    fm_w = painter.fontMetrics()
+                    w_tw = fm_w.horizontalAdvance(w_lbl_3d) + 10
+                    w_bx = p_u[0] - w_tw * 0.5
+                    w_by = p_u[1] - 28
+                    tag_top_y = w_by
+                    w_bg = QColor(12, 24, 34, 205) if self._is_dark else QColor(255, 255, 255, 220)
+                    painter.setBrush(QBrush(w_bg))
+                    painter.setPen(QPen(w_col_3d, 1.1))
+                    painter.drawRoundedRect(QRectF(w_bx, w_by, w_tw, wind_box_h), 4, 4)
+                    painter.setPen(QPen(w_col_3d if self._is_dark else QColor(25, 35, 45)))
+                    painter.drawText(QRectF(w_bx, w_by, w_tw, wind_box_h), Qt.AlignCenter, w_lbl_3d)
 
                 # 在载具名称上方紧邻绘制一排高辨识度纯几何矢量功能符号 (小锁 + 模式 + 起降 + 编队 + 任务 + 外设 + 告警)
                 if getattr(self.host, 'show_status_symbols', True):
@@ -1757,6 +2007,72 @@ class Usv3DCanvas(QWidget):
             painter.setFont(QFont("DejaVu Sans", 8, QFont.Bold))
             painter.drawText(QPointF(s1[0] + 4, s1[1] - 3), label)
 
+    def _draw_wind_arrows_3d(self, painter: QPainter, usv: dict, cam_basis):
+        """在飞艇/3D载具周围绘制 3 条平行实时风矢量流线箭头与风速/风向文字标注。"""
+        wind = extract_fresh_wind_estimate(usv)
+        if wind is None:
+            return
+        pos = usv.get('position', {}) or {}
+        ux = float(pos.get('x', 0.0))
+        uy = float(pos.get('y', 0.0))
+        uz = float(pos.get('z', 0.0))
+        vt = str(usv.get('vehicle_type', '') or '').strip().lower()
+        r_ring = 20.0 if vt in ('bionic_airship', 'airship') else (
+            5.0 if vt in ('bionic_dolphin', 'dolphin') else 2.6
+        )
+
+        speed = wind['speed']
+        wx, wy, wz = wind['wx'], wind['wy'], wind['wz']
+        w_norm = max(hypot(wx, wy), 1e-3)
+        dir_x = wx / w_norm
+        dir_y = wy / w_norm
+        dir_z = max(-0.35, min(0.35, wz / max(speed, 2.0)))
+        perp_x, perp_y = -dir_y, dir_x
+
+        # 箭头长度随风速 (0~12 m/s) 平滑缩放
+        spd_ratio = min(1.0, max(0.0, speed / 12.0))
+        arrow_len = r_ring * (0.75 + 1.15 * spd_ratio)
+        color = QColor(wind_speed_color_hex(speed))
+
+        # 3 条平行风流线：居中主箭头（偏艇侧上方）+ 两侧伴随短风纹
+        streams = [
+            (0.0, 0.42 * r_ring, 1.0, 2.6, 235),
+            (0.62 * r_ring, 0.20 * r_ring, 0.72, 1.6, 175),
+            (-0.62 * r_ring, 0.20 * r_ring, 0.72, 1.6, 175),
+        ]
+        tip_screen = None
+        for lat_off, z_off, len_scale, pen_w, alpha in streams:
+            L = arrow_len * len_scale
+            cx = ux + perp_x * lat_off
+            cy = uy + perp_y * lat_off
+            cz = uz + z_off
+            p0 = (cx - 0.5 * L * dir_x, cy - 0.5 * L * dir_y, cz - 0.5 * L * dir_z)
+            p1 = (cx + 0.5 * L * dir_x, cy + 0.5 * L * dir_y, cz + 0.5 * L * dir_z)
+            s0 = self.project_point(p0, cam_basis)
+            s1 = self.project_point(p1, cam_basis)
+            if not (s0 and s1):
+                continue
+            dx_s = s1[0] - s0[0]
+            dy_s = s1[1] - s0[1]
+            seg_px = hypot(dx_s, dy_s)
+            if seg_px < 6.0:
+                continue
+            c_draw = QColor(color)
+            c_draw.setAlpha(alpha)
+            painter.setPen(QPen(c_draw, pen_w, Qt.SolidLine, Qt.RoundCap))
+            painter.drawLine(QPointF(s0[0], s0[1]), QPointF(s1[0], s1[1]))
+
+            # 屏幕空间实心三角形箭头尖端
+            ux_s, uy_s = dx_s / seg_px, dy_s / seg_px
+            head_l = min(11.0, max(6.0, seg_px * 0.28)) if len_scale >= 0.9 else min(8.0, max(5.0, seg_px * 0.24))
+            head_w = head_l * 0.48
+            tip = QPointF(s1[0], s1[1])
+            left_pt = QPointF(s1[0] - head_l * ux_s - head_w * uy_s, s1[1] - head_l * uy_s + head_w * ux_s)
+            right_pt = QPointF(s1[0] - head_l * ux_s + head_w * uy_s, s1[1] - head_l * uy_s - head_w * ux_s)
+            painter.setBrush(QBrush(c_draw))
+            painter.setPen(Qt.NoPen)
+            painter.drawPolygon(QPolygonF([tip, left_pt, right_pt]))
+
     # -------------------- 鼠标交互：旋转 / 平移 / 缩放 / 点选 / 右键三维目标 --------------------
     def mousePressEvent(self, event):
         self._press_pos = event.pos()
@@ -1833,7 +2149,7 @@ class Usv3DCanvas(QWidget):
         if delta == 0:
             return
         factor = 0.86 if delta > 0 else 1.16
-        self.distance = max(3.5, min(1500.0, self.distance * factor))
+        self.distance = max(3.5, min(50000.0, self.distance * factor))
         self.update()
 
     def _pick_usv(self, sx: float, sy: float):
@@ -1915,6 +2231,7 @@ class UsvPlotWindow(QWidget):
         self.show_preview = True
         self.show_grid = True
         self.show_status_symbols = True
+        self.show_wind_arrows = True
         self.show_reach_rings = True
         self.show_symbol_legend = False
         self.auto_scale = True
@@ -2036,6 +2353,15 @@ class UsvPlotWindow(QWidget):
         self.btn_toggle_symbols.clicked.connect(self._on_toggle_status_symbols)
         layer_layout.addWidget(self.btn_toggle_symbols)
 
+        self.btn_toggle_wind = QPushButton("~ 风场箭头")
+        self.btn_toggle_wind.setObjectName("plotToggleBtn")
+        self.btn_toggle_wind.setCheckable(True)
+        self.btn_toggle_wind.setChecked(True)
+        self.btn_toggle_wind.setFixedHeight(26)
+        self.btn_toggle_wind.setToolTip("显示/隐藏飞艇周围的实时风向风速矢量箭头")
+        self.btn_toggle_wind.clicked.connect(self._on_toggle_wind_arrows)
+        layer_layout.addWidget(self.btn_toggle_wind)
+
         self.btn_toggle_legend = QPushButton("❔ 符号图例")
         self.btn_toggle_legend.setObjectName("plotToggleBtn")
         self.btn_toggle_legend.setCheckable(True)
@@ -2089,6 +2415,8 @@ class UsvPlotWindow(QWidget):
             'usv_roll_rings': {}, # {usv_id: PathCollection 海豚实时翻滚高亮双旋光环}
             'usv_lock_badges': {}, # {usv_id: PathCollection 纯矢量小锁符号}
             'usv_func_badges': {}, # {usv_id: [PathCollection, ...] 其他功能矢量符号}
+            'usv_wind_arrows': {}, # {usv_id: patches.FancyArrowPatch 2D 实时风矢量箭头}
+            'usv_wind_labels': {}, # {usv_id: Text 2D 风速/风向标注}
             'usv_labels': {},   # {usv_id: Text}
             'usv_trails': {},   # {usv_id: Line2D}
             'nav_lines': {},    # {usv_id: Line2D}
@@ -2496,12 +2824,19 @@ class UsvPlotWindow(QWidget):
             self.btn_mode_2d.setChecked(not is_3d)
         if hasattr(self, 'btn_toggle_symbols'):
             self.btn_toggle_symbols.setChecked(bool(getattr(self, 'show_status_symbols', True)))
+        if hasattr(self, 'btn_toggle_wind'):
+            self.btn_toggle_wind.setChecked(bool(getattr(self, 'show_wind_arrows', True)))
         if hasattr(self, 'btn_toggle_legend'):
             self.btn_toggle_legend.setChecked(bool(getattr(self, 'show_symbol_legend', False)))
 
     def _on_toggle_status_symbols(self, checked: bool):
         self.show_status_symbols = bool(checked)
         self.show_reach_rings = bool(checked)
+        self._refresh_mode_btn_styles(getattr(self.canvas_3d, '_is_dark', True))
+        self.update_plot()
+
+    def _on_toggle_wind_arrows(self, checked: bool):
+        self.show_wind_arrows = bool(checked)
         self._refresh_mode_btn_styles(getattr(self.canvas_3d, '_is_dark', True))
         self.update_plot()
 
@@ -2534,6 +2869,8 @@ class UsvPlotWindow(QWidget):
             self.btn_quick_3d_goal.setText(tr('plot_goal', lang))
         if hasattr(self, 'btn_toggle_symbols'):
             self.btn_toggle_symbols.setText(tr('plot_symbols', lang))
+        if hasattr(self, 'btn_toggle_wind'):
+            self.btn_toggle_wind.setText("~ 风场箭头" if lang == 'zh' else "~ Wind")
         if hasattr(self, 'btn_toggle_legend'):
             self.btn_toggle_legend.setText(tr('plot_legend', lang))
         if hasattr(self, 'canvas_3d'):
@@ -2692,6 +3029,14 @@ class UsvPlotWindow(QWidget):
             label='Area Center'
         )
         self.canvas.draw_idle()
+
+    def set_airship_qgc_waypoints(self, pts: list):
+        """飞艇专属：同步更新 3D 与 2D 主界面的 QGC 远距规划路径并自动缩放全景。"""
+        self._airship_qgc_waypoints_2d = list(pts or [])
+        if hasattr(self, 'canvas_3d') and self.canvas_3d is not None:
+            self.canvas_3d.set_airship_qgc_waypoints(self._airship_qgc_waypoints_2d)
+        if hasattr(self, 'canvas') and self.canvas is not None:
+            self.canvas.draw_idle()
 
     def set_preview_path(self, task_data_list, offset=(0.0, 0.0), angle=0.0):
         """Set task data for preview
@@ -2926,6 +3271,30 @@ class UsvPlotWindow(QWidget):
         self.active_usv_points = [] # For click detection
 
         # --- Draw Preview Trails (Plan) First ---
+        # 0.5 飞艇专属 QGC 远距规划路径 (2D 视图叠加绘制并纳入自动缩放视野)
+        qgc_pts = getattr(self, '_airship_qgc_waypoints_2d', None) or []
+        if not hasattr(self, '_qgc_2d_artists'):
+            self._qgc_2d_artists = []
+        for art in self._qgc_2d_artists:
+            try:
+                art.remove()
+            except Exception:
+                pass
+        self._qgc_2d_artists = []
+        if qgc_pts:
+            qx = [float(p.get('x', 0.0)) for p in qgc_pts]
+            qy = [float(p.get('y', 0.0)) for p in qgc_pts]
+            all_x.extend(qx)
+            all_y.extend(qy)
+            ln, = self.ax.plot(qx, qy, color='#00E5FF', linestyle='--', linewidth=1.8, marker='o', markersize=5, zorder=6)
+            self._qgc_2d_artists.append(ln)
+            for p in qgc_pts:
+                tx = self.ax.text(
+                    float(p.get('x', 0.0)), float(p.get('y', 0.0)),
+                    f" {p.get('name', 'WP')}", color='#00E5FF', fontsize=8, fontweight='bold', zorder=7
+                )
+                self._qgc_2d_artists.append(tx)
+
         if self.show_preview and hasattr(self, 'preview_trails'):
             for uid, points in self.preview_trails.items():
                 if len(points) > 0:
@@ -3203,6 +3572,69 @@ class UsvPlotWindow(QWidget):
                     scatter.set_linewidths([edge_width])
                     scatter.set_paths([rotated_marker.get_path().transformed(rotated_marker.get_transform())])
                     scatter.set_visible(True)
+
+            # --- 3a. 飞艇/3D载具周围实时风向风速矢量箭头 (2D) ---
+            wind_2d = extract_fresh_wind_estimate(usv) if getattr(self, 'show_wind_arrows', True) else None
+            if wind_2d is not None:
+                xlim_now = self.ax.get_xlim()
+                view_span = max(20.0, abs(xlim_now[1] - xlim_now[0]))
+                w_spd = wind_2d['speed']
+                w_ang = atan2(wind_2d['wy'], wind_2d['wx'])
+                w_len = view_span * (0.045 + 0.065 * min(1.0, w_spd / 12.0))
+                w_off = view_span * 0.032
+                # 将箭头偏移至飞艇侧方，避免遮挡艇身轮廓与航向箭头
+                cx_w = x - sin(w_ang) * w_off
+                cy_w = y + cos(w_ang) * w_off
+                x0_w = cx_w - 0.5 * w_len * cos(w_ang)
+                y0_w = cy_w - 0.5 * w_len * sin(w_ang)
+                x1_w = cx_w + 0.5 * w_len * cos(w_ang)
+                y1_w = cy_w + 0.5 * w_len * sin(w_ang)
+                w_color = wind_speed_color_hex(w_spd)
+
+                if usv_id not in self.artists['usv_wind_arrows']:
+                    arr = patches.FancyArrowPatch(
+                        (x0_w, y0_w), (x1_w, y1_w),
+                        arrowstyle='-|>,head_length=7,head_width=4.5',
+                        color=w_color, linewidth=2.2, alpha=0.92, zorder=12,
+                    )
+                    self.ax.add_patch(arr)
+                    self.artists['usv_wind_arrows'][usv_id] = arr
+                else:
+                    arr = self.artists['usv_wind_arrows'][usv_id]
+                    arr.set_positions((x0_w, y0_w), (x1_w, y1_w))
+                    arr.set_color(w_color)
+                    arr.set_visible(True)
+
+                w_lbl_text = _i18n_t(
+                    f"风 {w_spd:.1f}m/s {wind_2d['dir_deg']:.0f}°",
+                    f"W {w_spd:.1f}m/s {wind_2d['dir_deg']:.0f}°",
+                )
+                # 风数据标识紧贴基本标识正下方（居中对齐，避免与基本标识及风箭头重合）
+                w_lbl_trans = offset_copy(self.ax.transData, fig=self.figure, x=0.0, y=11.0, units='points')
+                if usv_id not in self.artists['usv_wind_labels']:
+                    w_txt = self.ax.text(
+                        x, y, w_lbl_text,
+                        fontsize=7.8, fontweight='bold', color=w_color,
+                        ha='center', va='bottom', zorder=14,
+                        transform=w_lbl_trans,
+                        bbox=dict(boxstyle='round,pad=0.16', facecolor='#0E1C28', edgecolor=w_color, alpha=0.86, linewidth=0.9),
+                    )
+                    self.artists['usv_wind_labels'][usv_id] = w_txt
+                else:
+                    w_txt = self.artists['usv_wind_labels'][usv_id]
+                    w_txt.set_transform(w_lbl_trans)
+                    w_txt.set_position((x, y))
+                    w_txt.set_text(w_lbl_text)
+                    w_txt.set_color(w_color)
+                    w_txt.set_ha('center')
+                    w_txt.set_va('bottom')
+                    w_txt.get_bbox_patch().set_edgecolor(w_color)
+                    w_txt.set_visible(True)
+            else:
+                if usv_id in self.artists['usv_wind_arrows']:
+                    self.artists['usv_wind_arrows'][usv_id].set_visible(False)
+                if usv_id in self.artists['usv_wind_labels']:
+                    self.artists['usv_wind_labels'][usv_id].set_visible(False)
             
             # --- 3b. 领队外圈光环与武装状态光环 ---
             is_leader = (usv_id in self._formation_leader_ids) or (str(usv_id).lstrip('/') in self._formation_leader_ids)
@@ -3266,7 +3698,8 @@ class UsvPlotWindow(QWidget):
                 n_badges = len(badges)
                 step_pts = 13.0
                 start_dx_pts = -0.5 * (n_badges - 1) * step_pts
-                lock_trans = offset_copy(self.ax.transData, fig=self.figure, x=start_dx_pts, y=28.0, units='points')
+                badge_y_pts = 44.0 if (wind_2d is not None and self.show_labels) else 28.0
+                lock_trans = offset_copy(self.ax.transData, fig=self.figure, x=start_dx_pts, y=badge_y_pts, units='points')
                 if usv_id in self.artists['usv_lock_badges']:
                     try:
                         self.artists['usv_lock_badges'][usv_id].remove()
@@ -3288,7 +3721,7 @@ class UsvPlotWindow(QWidget):
                 for b_i, fb in enumerate(badges[1:], start=1):
                     f_trans = offset_copy(
                         self.ax.transData, fig=self.figure,
-                        x=start_dx_pts + b_i * step_pts, y=28.0, units='points'
+                        x=start_dx_pts + b_i * step_pts, y=badge_y_pts, units='points'
                     )
                     mk = MPL_BADGE_MARKERS.get(fb['kind'], 'o')
                     fa_sc = self.ax.scatter(
@@ -3459,8 +3892,11 @@ class UsvPlotWindow(QWidget):
                     label_color = '#00E5FF' if roll_dir_2d >= 0 else '#FF80AB'
                 elif bool(usv.get('yielding_active', False)):
                     roll_tag_2d = " · [让位]"
-                label_str = f"{role_prefix}{clean_id}{alt_tag_2d}{spd_tag_2d}{mode_tag_2d}{roll_tag_2d}"
-                lbl_trans = offset_copy(self.ax.transData, fig=self.figure, x=0.0, y=13.0, units='points')
+                _, batt_str_2d, _ = extract_battery_status(usv)
+                batt_tag_2d = _i18n_t(f" 电:{batt_str_2d}", f" B:{batt_str_2d}")
+                label_str = f"{role_prefix}{clean_id}{alt_tag_2d}{spd_tag_2d}{batt_tag_2d}{mode_tag_2d}{roll_tag_2d}"
+                lbl_y_pts = 26.0 if wind_2d is not None else 13.0
+                lbl_trans = offset_copy(self.ax.transData, fig=self.figure, x=0.0, y=lbl_y_pts, units='points')
                 bd_2d = ('#00E5FF' if roll_dir_2d >= 0 else '#FF4081') if is_rolling_2d else (
                     '#00E676' if bool(usv.get('armed', False)) else '#FF5252'
                 )
@@ -3501,6 +3937,8 @@ class UsvPlotWindow(QWidget):
                 if uid in self.artists['usv_arm_halos']: self.artists['usv_arm_halos'][uid].set_visible(False)
                 if uid in self.artists['usv_roll_rings']: self.artists['usv_roll_rings'][uid].set_visible(False)
                 if uid in self.artists['usv_lock_badges']: self.artists['usv_lock_badges'][uid].set_visible(False)
+                if uid in self.artists['usv_wind_arrows']: self.artists['usv_wind_arrows'][uid].set_visible(False)
+                if uid in self.artists['usv_wind_labels']: self.artists['usv_wind_labels'][uid].set_visible(False)
                 for oa in self.artists['usv_func_badges'].get(uid, []):
                     oa.set_visible(False)
                 if uid in self.artists['nav_reach_circles']: self.artists['nav_reach_circles'][uid].set_visible(False)

@@ -46,6 +46,8 @@ class ROSSignal(QObject):
     # 添加导航状态更新信号
     nav_status_update = pyqtSignal(str, str)        # 导航状态更新信号，参数：USV ID, 状态字符串
     navigation_feedback = pyqtSignal(str, object)   # 导航反馈信号，参数：USV ID, 反馈数据对象
+    navigation_result = pyqtSignal(dict)            # 导航到达结果信号，参数：{'usv_id','goal_id','success','message'}
+    airship_global_waypoint_command = pyqtSignal(dict)  # 飞艇专属 QGC 经纬高目标下发信号
 
     # 通用字符串命令信号
     str_command = pyqtSignal(str)          # 通用字符串命令，参数：命令字符串

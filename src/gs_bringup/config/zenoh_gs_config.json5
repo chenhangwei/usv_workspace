@@ -28,6 +28,7 @@
           ".*/usv_state",
           ".*/telemetry/status",
           ".*/flight_state",
+          ".*/rl_policy/wind_estimate",
           ".*/fmu/out/vehicle_status",
           ".*/fmu/out/vehicle_status_v1",
           ".*/fmu/out/vehicle_local_position",

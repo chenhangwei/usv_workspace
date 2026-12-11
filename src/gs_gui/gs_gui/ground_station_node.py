@@ -345,6 +345,35 @@ class GroundStationNode(Node):
         self.target_yield_manager.clear_all()
         self.cluster_controller.stop_cluster_task("GUI 手动停止")
 
+    def send_airship_global_waypoint_callback(self, payload: dict):
+        """飞艇专属：处理地面站 QGC 面板发来的全球经纬高目标下发请求。"""
+        if not isinstance(payload, dict):
+            return
+        usv_id = str(payload.get('usv_id', '')).lstrip('/')
+        if not usv_id:
+            return
+        x = float(payload.get('x', 0.0))
+        y = float(payload.get('y', 0.0))
+        z = float(payload.get('z', 0.0))
+        # 飞艇远距户外经纬高航点按距离与爬升高度动态放宽超时（保底 1800s = 30min，最高 7200s = 2h）
+        est_dist = (x * x + y * y) ** 0.5
+        est_timeout = max(1800.0, min(7200.0, est_dist / 2.5 + abs(z) / 0.25 + 600.0))
+        timeout_val = float(payload.get('timeout', est_timeout) or est_timeout)
+        self.send_nav_goal_via_topic(
+            usv_id=usv_id,
+            x=x,
+            y=y,
+            z=z,
+            timeout=timeout_val,
+            step=payload.get('step', 9001),
+            task_name=str(payload.get('task_name', 'airship_qgc_wp')),
+            use_global_position=True,
+            target_lat=float(payload.get('target_lat', 0.0)),
+            target_lon=float(payload.get('target_lon', 0.0)),
+            target_alt_amsl=float(payload.get('target_alt_amsl', 0.0)),
+            enable_terrain_avoidance=bool(payload.get('enable_terrain_avoidance', True)),
+        )
+
     def _check_target_occupancy_yield(self):
         """周期性巡检目标点被其他空闲/驻留设备占据的情况，并自动触发临时让位与安全回位。"""
         if not getattr(self, 'enable_target_occupancy_yield', True):
@@ -356,8 +385,8 @@ class GroundStationNode(Node):
 
     # 机架自适应默认目标到达判定阈值表 (XY 米, Z 米)
     AIRFRAME_ARRIVAL_DEFAULTS = {
-        'bionic_airship': (8.0, 2.5),
-        'airship': (8.0, 2.5),
+        'bionic_airship': (15.0, 8.0),
+        'airship': (15.0, 8.0),
         'bionic_dolphin': (2.8, 1.2),
         'dolphin': (2.8, 1.2),
         'flying_sphere': (1.5, 0.8),
@@ -791,17 +820,25 @@ class GroundStationNode(Node):
         nav_mode=0, sync_timeout=10.0, arrival_quality_threshold=0.8,
         is_lookahead=False, task_name='',
         maneuver_trigger_progress=-1.0, maneuver_trigger_after_m=0.0,
-        is_yield_task=False
+        is_yield_task=False,
+        use_global_position=False, target_lat=0.0, target_lon=0.0,
+        target_alt_amsl=0.0, enable_terrain_avoidance=True
     ):
         """
-        通过话题方式向指定USV发送导航目标点（兼容 3D 阈值与编排/同步/机动参数）
+        通过话题方式向指定USV发送导航目标点（兼容 3D 阈值、编排/同步/机动参数以及飞艇经纬高 QGC 航点）
         """
         from common_interfaces.msg import NavigationGoal
         from geometry_msgs.msg import PoseStamped
         
-        # 验证目标点
+        # 验证目标点（飞艇全球经纬高远距模式使用宽泛户外安全界限）
         try:
-            self._validate_target_position(x, y, z)
+            if use_global_position:
+                if not (-90.0 <= float(target_lat) <= 90.0 and -180.0 <= float(target_lon) <= 180.0):
+                    raise ValueError(f"经纬度越界: ({target_lat}, {target_lon})")
+                if not (-500.0 <= float(target_alt_amsl) <= 6000.0):
+                    raise ValueError(f"海拔高度越界: {target_alt_amsl}m")
+            else:
+                self._validate_target_position(x, y, z)
         except ValueError as e:
             self.get_logger().error(f"目标点验证失败: {e}")
             self.ros_signal.nav_status_update.emit(usv_id, "失败")
@@ -873,6 +910,14 @@ class GroundStationNode(Node):
         goal_msg.sync_timeout = float(sync_timeout)
         goal_msg.arrival_quality_threshold = float(arrival_quality_threshold)
         goal_msg.timeout = float(timeout)
+
+        # 全球经纬高航点扩展（飞艇 QGC 式连续定点飞行）
+        if hasattr(goal_msg, 'use_global_position'):
+            goal_msg.use_global_position = bool(use_global_position)
+            goal_msg.target_lat = float(target_lat)
+            goal_msg.target_lon = float(target_lon)
+            goal_msg.target_alt_amsl = float(target_alt_amsl)
+            goal_msg.enable_terrain_avoidance = bool(enable_terrain_avoidance)
 
         # 按机架自适应/在线覆盖下发 3D/2D 到达判定阈值
         try:
@@ -1024,6 +1069,15 @@ class GroundStationNode(Node):
             f"🔍 [DEBUG] 收到导航结果: usv_id={usv_id}, goal_id={msg.goal_id}, "
             f"success={msg.success}, message={msg.message}"
         )
+        try:
+            self.ros_signal.navigation_result.emit({
+                'usv_id': str(usv_id).lstrip('/'),
+                'goal_id': int(msg.goal_id),
+                'success': bool(msg.success),
+                'message': str(msg.message),
+            })
+        except Exception:
+            pass
         
         # 检查是否是当前目标的结果
         cached = self._usv_nav_target_cache.get(usv_id)
@@ -1923,6 +1977,20 @@ class GroundStationNode(Node):
 
         if updated:
             self.led_infection_handler.propagate_color_update(usv_id)
+
+    def handle_sound_state_feedback(self, usv_id, msg):
+        """处理来自 USV 的声音状态回传（同步实际活跃状态到态势图符号）。"""
+        if msg is None:
+            return
+        payload_raw = getattr(msg, 'data', '')
+        if not payload_raw:
+            return
+        try:
+            payload = json.loads(payload_raw)
+        except (TypeError, json.JSONDecodeError):
+            return
+        if 'active' in payload and hasattr(self, '_usv_sound_active'):
+            self._usv_sound_active[usv_id] = bool(payload['active'])
     
     def update_area_center_callback(self, offset_dict):
         """

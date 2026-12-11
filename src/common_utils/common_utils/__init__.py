@@ -26,6 +26,15 @@ from .serial_manager import SerialResourceManager
 from .process_tracker import ProcessTracker
 from .thread_safety import thread_safe, ThreadSafeDict
 from .geo_utils import GeoUtils
+from .terrain_map import (
+    CorridorObstacle,
+    DEFAULT_OBSTACLE_HEIGHT_M,
+    DEFAULT_OBSTACLE_RADIUS_M,
+    OfflineTerrainManager,
+    PointObstacle,
+    ProfileSample,
+    WaypointAltitudeCheck,
+)
 from .formation_geometry import (
     DynamicFormationParams,
     FormationCalculator,
@@ -48,6 +57,13 @@ __all__ = [
     'thread_safe',
     'ThreadSafeDict',
     'GeoUtils',
+    'CorridorObstacle',
+    'DEFAULT_OBSTACLE_HEIGHT_M',
+    'DEFAULT_OBSTACLE_RADIUS_M',
+    'OfflineTerrainManager',
+    'PointObstacle',
+    'ProfileSample',
+    'WaypointAltitudeCheck',
     'DynamicFormationParams',
     'FormationCalculator',
     'FormationOffset',

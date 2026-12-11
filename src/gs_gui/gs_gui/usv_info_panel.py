@@ -202,6 +202,7 @@ class UsvInfoPanel(QWidget):
         group_colors = {
             'basic_group': '#3498db',
             'position_group': '#27ae60',
+            'airship_group': '#00bcd4',
             'battery_group': '#f39c12',
             'gps_group': '#9b59b6',
             'readiness_group': '#16a085',
@@ -271,6 +272,11 @@ class UsvInfoPanel(QWidget):
         # ==================== 位置信息组 ====================
         self.position_group = self._create_position_info_group()
         content_layout.addWidget(self.position_group)
+
+        # ==================== 飞艇专属：气囊气压与三维地形避障 ====================
+        self.airship_group = self._create_airship_envelope_group()
+        self.airship_group.setVisible(False)
+        content_layout.addWidget(self.airship_group)
         
         # ==================== 电池信息组 ====================
         self.battery_group = self._create_battery_info_group()
@@ -456,6 +462,39 @@ class UsvInfoPanel(QWidget):
         layout.addWidget(self.speed_label, 4, 1)
         layout.addWidget(QLabel("m/s"), 4, 2)
         
+        layout.setColumnStretch(1, 1)
+        group.setLayout(layout)
+        return group
+
+    def _create_airship_envelope_group(self):
+        """创建飞艇专属：气囊气压监控与三维地形避障状态组（非飞艇机架自动隐藏）。"""
+        group = QGroupBox("🎈 飞艇囊压与三维地形避障")
+        group.setStyleSheet(self._get_groupbox_style("#00bcd4"))
+
+        layout = QGridLayout()
+        layout.setSpacing(5)
+        layout.setContentsMargins(10, 12, 10, 10)
+
+        self.envelope_pressure_bar = QProgressBar()
+        self.envelope_pressure_bar.setMinimum(0)
+        self.envelope_pressure_bar.setMaximum(1400)
+        self.envelope_pressure_bar.setValue(0)
+        self.envelope_pressure_bar.setFormat("%v Pa")
+        layout.addWidget(self._create_key_label("囊压ΔP:"), 0, 0)
+        layout.addWidget(self.envelope_pressure_bar, 0, 1, 1, 2)
+
+        self.envelope_state_label = self._create_value_label("--")
+        layout.addWidget(self._create_key_label("囊压态:"), 1, 0)
+        layout.addWidget(self.envelope_state_label, 1, 1, 1, 2)
+
+        self.envelope_vz_cap_label = self._create_value_label("--")
+        layout.addWidget(self._create_key_label("升降限:"), 2, 0)
+        layout.addWidget(self.envelope_vz_cap_label, 2, 1, 1, 2)
+
+        self.airship_terrain_label = self._create_value_label("待命")
+        layout.addWidget(self._create_key_label("地形避:"), 3, 0)
+        layout.addWidget(self.airship_terrain_label, 3, 1, 1, 2)
+
         layout.setColumnStretch(1, 1)
         group.setLayout(layout)
         return group
@@ -807,6 +846,8 @@ class UsvInfoPanel(QWidget):
             
             sat_count = state.get('gps_satellites_visible')
             if sat_count is None:
+                sat_count = state.get('gps_satellites_used')
+            if sat_count is None:
                 self.satellite_label.setText("--")
             else:
                 try:
@@ -816,6 +857,51 @@ class UsvInfoPanel(QWidget):
             self._update_satellite_style(sat_count)
 
             self.gps_accuracy_label.setText(self._format_float(state.get('gps_eph'), precision=1))
+
+            # 飞艇专属囊压与三维地形避障卡片：仅 bionic_airship 显示，其他机架彻底隐藏
+            is_airship = vt in ('bionic_airship', 'airship')
+            if hasattr(self, 'airship_group'):
+                self.airship_group.setVisible(is_airship)
+            if is_airship and hasattr(self, 'envelope_pressure_bar'):
+                ep_valid = bool(state.get('envelope_pressure_valid', False))
+                dp_pa = float(state.get('envelope_diff_pressure_pa', 0.0) or 0.0)
+                ep_st = int(state.get('envelope_pressure_state', 0) or 0)
+                v_up = float(state.get('max_safe_climb_speed', 0.0) or 0.0)
+                v_dn = float(state.get('max_safe_descent_speed', 0.0) or 0.0)
+                if ep_valid:
+                    self.envelope_pressure_bar.setValue(max(0, min(1400, int(round(dp_pa)))))
+                    self.envelope_pressure_bar.setFormat(f"{dp_pa:.0f} Pa")
+                    state_map = {
+                        1: ("稳定正常", "#2ecc71"),
+                        2: ("低压预警(限降补气)", "#f39c12"),
+                        3: ("危急低压(禁降限推!)", "#e74c3c"),
+                        4: ("高压预警(限爬排气)", "#f39c12"),
+                        5: ("危急高压(禁爬泄压!)", "#e74c3c"),
+                        6: ("传感器故障(保守限速)", "#e67e22"),
+                    }
+                    st_txt, st_col = state_map.get(ep_st, ("未知", "#95a5a6"))
+                    self.envelope_state_label.setText(st_txt)
+                    self.envelope_state_label.setStyleSheet(f"color: {st_col}; font-weight: bold;")
+                    self.envelope_vz_cap_label.setText(f"↑{v_up:.2f} / ↓{v_dn:.2f} m/s")
+                else:
+                    self.envelope_pressure_bar.setValue(0)
+                    self.envelope_pressure_bar.setFormat("-- Pa")
+                    self.envelope_state_label.setText("未连接/已关闭")
+                    self.envelope_vz_cap_label.setText("--")
+
+                if bool(state.get('terrain_orbit_climb', False)):
+                    lbl = str(state.get('terrain_obstacle_label') or '前方高障')
+                    self.airship_terrain_label.setText(f"🌀 盘旋爬高避障: {lbl}")
+                    self.airship_terrain_label.setStyleSheet("color: #ff9800; font-weight: bold;")
+                elif bool(state.get('terrain_avoidance_active', False)):
+                    lbl = str(state.get('terrain_obstacle_label') or '地形抬高')
+                    safe_a = state.get('terrain_min_safe_alt_amsl')
+                    sa_str = f"≥{safe_a:.0f}m" if safe_a is not None else ""
+                    self.airship_terrain_label.setText(f"🛡️ 高度错开中 {sa_str} ({lbl})")
+                    self.airship_terrain_label.setStyleSheet("color: #00e5ff; font-weight: bold;")
+                else:
+                    self.airship_terrain_label.setText("✅ 正常监控")
+                    self.airship_terrain_label.setStyleSheet("color: #2ecc71; font-weight: bold;")
 
             # 在线时长逻辑：连接时开始计时；断线时清零
             import time as _time

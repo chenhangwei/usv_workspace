@@ -36,8 +36,8 @@ usv_fleet:
     safety_radius: 17.5                              # 28m 飞艇碰撞半径（46.67x 无人船 0.375m）
     default_altitude: 15.0                           # 默认起飞预高度 15m
     landing_altitude: 0.5                            # 默认降落保护锁桨高度 0.5m
-    reach_xy_threshold: 8.0                          # 水平到点阈值 8.0m (适配 28m 巨型飞艇最小转弯半径)
-    reach_z_threshold: 2.5                           # 高度到点阈值 2.5m
+    reach_xy_threshold: 15.0                         # 水平到点阈值 15.0m (适配 28m 巨型飞艇最小转弯半径与风扰)
+    reach_z_threshold: 8.0                           # 高度到点阈值 8.0m (兼容风扰与错层避障高度偏差)
     fcu_url: "udp://192.168.10.1:14550@192.168.10.2:14550"          # 飞控串口
     system_id: 1                                     # MAVLink 系统 ID
     gcs_url: "udp://192.168.68.55:14551@192.168.68.50:14550"      # 地面站通信地址（可选）

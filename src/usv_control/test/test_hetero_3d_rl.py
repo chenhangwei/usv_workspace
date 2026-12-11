@@ -8,9 +8,11 @@ from usv_control.rl_policy.hetero_3d import (
     ACTION_DIM_3D,
     ACTION_DIM_DOLPHIN_6D,
     EGO_DIM_3D,
+    EGO_DIM_3D_WITH_WIND,
     NEIGHBOR_DIM_3D,
     LoadedHetero3DPolicy,
     NeighborState3D,
+    OnlineWindEstimator3D,
     build_hetero_3d_observation,
     compute_effective_turn_radius,
     compute_layer_priority_sign,
@@ -48,6 +50,7 @@ def test_hetero_3d_model_load_and_inference(vehicle_type: str):
         prev_cmd=(spec.v_cruise * 0.5, 0.0, 0.0),
         neighbors=[],
         max_neighbors=policy.max_neighbors,
+        include_wind=policy.uses_wind_obs,
     )
     act_clear = policy.predict(obs_clear)
     assert act_clear.shape == (expected_dim,)
@@ -88,6 +91,7 @@ def test_hetero_3d_model_load_and_inference(vehicle_type: str):
             )
         ],
         max_neighbors=policy.max_neighbors,
+        include_wind=policy.uses_wind_obs,
     )
     act_conflict = policy.predict(obs_conflict)
     assert act_conflict.shape == (expected_dim,)
@@ -478,5 +482,128 @@ def test_adaptive_sluggish_yaw_and_crosswind_no_orbiting(vehicle_type: str):
 
     assert info['trainable_reached'], f'{vehicle_type} orbited or failed under sluggish yaw + crosswind'
     assert not info['any_collision']
+
+
+def test_airship_online_wind_estimator_and_explicit_wind_policy():
+    """验证飞艇无硬件空速计在线风场估计器 + 19D 显式风感知 RL 策略：
+    1) 在侧风 + 逆风 + 垂向气流下，OnlineWindEstimator3D 在数秒内准确收敛至真实 ENU 风矢量；
+    2) 新版 bionic_airship 模型启用 ego_dim=19 (uses_wind_obs=True)，旧版球/海豚保持 ego_dim=16 向后兼容；
+    3) 对同一飞艇直飞状态，注入左/右对称侧风与强逆风时，RL 策略显式产生反对称蟹行偏航与逆风补速。
+    """
+    spec = get_vehicle_spec('bionic_airship')
+    est = OnlineWindEstimator3D(spec)
+    true_wind = (-6.0, 8.0, 0.5)  # 6 m/s 逆风 + 8 m/s 左侧风 + 0.5 m/s 上升气流 (yaw=0)
+    cmd_v = spec.v_cruise
+    cmd_vz = 0.0
+    dt = 0.1
+    v_air_fwd = cmd_v
+    for _ in range(80):  # 8s 模拟
+        vx = v_air_fwd + true_wind[0]
+        vy = true_wind[1]
+        vz = cmd_vz + true_wind[2]
+        wx, wy, wz = est.update(
+            dt=dt,
+            yaw=0.0,
+            vel_world=(vx, vy, vz),
+            omega=0.0,
+            cmd_v_fwd=cmd_v,
+            cmd_vz=cmd_vz,
+            active=True,
+        )
+    assert abs(wx - true_wind[0]) < 0.6, f'wx estimate inaccurate: {wx} vs {true_wind[0]}'
+    assert abs(wy - true_wind[1]) < 0.5, f'wy estimate inaccurate: {wy} vs {true_wind[1]}'
+    assert abs(wz - true_wind[2]) < 0.15, f'wz estimate inaccurate: {wz} vs {true_wind[2]}'
+
+    # 校验 19D 飞艇模型与 16D 既有模型共存兼容
+    airship_policy = _load_runtime_policy(str(MODELS_DIR / 'bionic_airship_rl_policy.pt'), 'auto', 'cpu')
+    sphere_policy = _load_runtime_policy(str(MODELS_DIR / 'flying_sphere_rl_policy.pt'), 'auto', 'cpu')
+    assert airship_policy.ego_dim == EGO_DIM_3D_WITH_WIND and airship_policy.uses_wind_obs
+    assert sphere_policy.ego_dim == EGO_DIM_3D and not sphere_policy.uses_wind_obs
+
+    def _obs_with_wind(wind_w, vel_w):
+        return build_hetero_3d_observation(
+            spec=spec,
+            pos=(100.0, 0.0, 50.0),
+            yaw=0.0,
+            vel_world=vel_w,
+            omega=0.0,
+            route_start=(0.0, 0.0, 50.0),
+            route_goal=(400.0, 0.0, 50.0),
+            prev_cmd=(spec.v_cruise, 0.0, 0.0),
+            neighbors=[],
+            max_neighbors=airship_policy.max_neighbors,
+            wind_est_world=wind_w,
+            include_wind=True,
+        )
+
+    act_calm = airship_policy.predict(_obs_with_wind((0.0, 0.0, 0.0), (spec.v_cruise, 0.0, 0.0)))
+    act_cross_pos = airship_policy.predict(_obs_with_wind((0.0, 8.0, 0.0), (spec.v_cruise, 8.0, 0.0)))
+    act_cross_neg = airship_policy.predict(_obs_with_wind((0.0, -8.0, 0.0), (spec.v_cruise, -8.0, 0.0)))
+    act_headwind = airship_policy.predict(_obs_with_wind((-9.0, 0.0, 0.0), (spec.v_cruise - 9.0, 0.0, 0.0)))
+
+    # 侧风产生相反方向的迎风蟹行转向，逆风提升前向空速指令
+    assert act_cross_pos[2] < -0.05 and act_cross_neg[2] > 0.05
+    assert act_headwind[0] > act_calm[0] + 0.5
+
+
+def test_airship_wind_coupled_speed_governor_and_tailwind_steer_floor():
+    """Verify airship airspeed-groundspeed decoupled governor prevents tailwind rudder stall & headwind over-throttle."""
+    import math
+    from usv_control.rl_policy.policy_inference_node import _govern_airship_speed_and_crab
+
+    spec = get_vehicle_spec('bionic_airship')
+
+    # 1) 10 m/s tailwind (wind=+X, yaw=0): even during sharp turn / low RL v_fwd, ground speed floor >= 15.5 m/s (Va >= 5.5 m/s)
+    v_tw_turn, _ = _govern_airship_speed_and_crab(
+        3.2, 0.4,
+        cur_dist_xy=60.0, he_virt=math.radians(110.0), yaw=0.0,
+        vx=11.0, vy=0.0, sep_now=5.0,
+        wind_est_world=(10.0, 0.0, 0.0),
+        v_cruise=spec.v_cruise, v_max=spec.v_max,
+    )
+    assert v_tw_turn >= 15.5 - 1e-6, f'Tailwind steer floor too low: {v_tw_turn}'
+
+    # 1b) 10 m/s tailwind cruise: cap keeps airspeed economical (<= 8.5 m/s -> Vg <= 18.5 m/s)
+    v_tw_cruise, _ = _govern_airship_speed_and_crab(
+        22.0, 0.0,
+        cur_dist_xy=220.0, he_virt=0.0, yaw=0.0,
+        vx=15.0, vy=0.0, sep_now=5.0,
+        wind_est_world=(10.0, 0.0, 0.0),
+        v_cruise=spec.v_cruise, v_max=spec.v_max,
+    )
+    assert 15.5 <= v_tw_cruise <= 18.5 + 1e-6
+
+    # 2) 10 m/s headwind (wind=-X, yaw=0): optimal Va* ~15.5 m/s -> PX4 ground speed Vg ~5.5 m/s (not 22 m/s!)
+    v_hw_cruise, _ = _govern_airship_speed_and_crab(
+        20.0, 0.0,
+        cur_dist_xy=220.0, he_virt=0.0, yaw=0.0,
+        vx=5.0, vy=0.0, sep_now=5.0,
+        wind_est_world=(-10.0, 0.0, 0.0),
+        v_cruise=spec.v_cruise, v_max=spec.v_max,
+    )
+    assert 5.0 <= v_hw_cruise <= 6.0, f'Headwind ground speed should track Va*~15.5m/s (Vg~5.5m/s), got {v_hw_cruise}'
+
+    # 3) 10 m/s pure crosswind (wind=-Y, yaw=0): economical Va = 14.0 m/s and crab lock steers into wind (+yaw)
+    v_cw, omega_cw = _govern_airship_speed_and_crab(
+        20.0, 0.0,
+        cur_dist_xy=100.0, he_virt=0.0, yaw=0.0,
+        vx=9.0, vy=-7.5, sep_now=5.0,
+        wind_est_world=(0.0, -10.0, 0.0),
+        v_cruise=spec.v_cruise, v_max=spec.v_max,
+    )
+    assert 11.0 <= v_cw <= 14.5
+    assert omega_cw > 0.4, f'Crosswind from +Y pushing -Y should command positive (+Y) crab turn, got {omega_cw}'
+
+    # 4) Calm wind cruise: economical 14.0 m/s
+    v_calm, _ = _govern_airship_speed_and_crab(
+        18.0, 0.0,
+        cur_dist_xy=220.0, he_virt=0.0, yaw=0.0,
+        vx=13.5, vy=0.0, sep_now=5.0,
+        wind_est_world=(0.0, 0.0, 0.0),
+        v_cruise=spec.v_cruise, v_max=spec.v_max,
+    )
+    assert v_calm == pytest.approx(14.0, abs=0.1)
+
+
 
 

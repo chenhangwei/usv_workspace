@@ -20,6 +20,8 @@ setup(
     description='PX4 + Gazebo 单载具独立 SITL 仿真与 RL 启动包',
     license='Apache-2.0',
     entry_points={
-        'console_scripts': [],
+        'console_scripts': [
+            'gz_airship_pressure_bridge = usv_sim.gz_airship_pressure_bridge:main',
+        ],
     },
 )

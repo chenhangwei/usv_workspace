@@ -22,6 +22,7 @@
   ros2 launch usv_sim sitl_rl_launch.py namespace:=usv_03 vehicle_type:=bionic_airship
 """
 
+import math
 import os
 import re
 import subprocess
@@ -75,9 +76,9 @@ VEHICLE_PROFILES = {
         'sim_model': 'bionic_airship',
         'platform_mode': '3d',
         'use_6dof': 'true',
-        'reach_xy': '8.00',
-        'reach_z': '2.50',
-        'default_z': 0.5,
+        'reach_xy': '15.00',
+        'reach_z': '8.00',
+        'default_z': 4.5,
         'grid_spacing': 46.0,
         'rl_model': 'bionic_airship_rl_policy.pt',
         'rl_cruise_speed': '1.50',
@@ -320,6 +321,9 @@ def _setup_agent(context, *args, **kwargs):
         f'PX4_SIM_MODEL={profile["sim_model"]}',
         f'PX4_GZ_MODEL_POSE="{pose_str}"',
         f'PX4_GZ_WORLD={gz_world}',
+        'PX4_HOME_LAT=30.0',
+        'PX4_HOME_LON=120.0',
+        'PX4_HOME_ALT=47.0',
         f'PX4_UXRCE_DDS_NS={namespace}',
         f'UXRCE_DDS_DOM_ID={domain_id}',
         f'UXRCE_DDS_PRT={agent_port}',
@@ -382,6 +386,63 @@ def _setup_agent(context, *args, **kwargs):
         )
     )
 
+    # 28m 飞艇自动在鼻锥前方 0.5m 处生成实体地面系留塔（鼻锥 x=+14.0m，系留塔位于 x=+14.5m、高 4.5m，可 360° 自由绕塔旋转）
+    if vehicle_type == 'bionic_airship':
+        try:
+            sx = float(spawn_x)
+            sy = float(spawn_y)
+        except ValueError:
+            sx, sy = 0.0, 0.0
+        mast_x = sx + 14.5
+        mast_y = sy
+        mast_sdf = os.path.join(px4_dir, 'Tools/simulation/gz/models/mooring_mast/model.sdf')
+        mast_name = f'mooring_mast_{namespace}'
+        mast_cmd = (
+            f'for i in $(seq 1 30); do '
+            f'  if gz service -l 2>/dev/null | grep -q "/world/{gz_world}/create"; then '
+            f'    gz service -s /world/{gz_world}/create '
+            f'      --reqtype gz.msgs.EntityFactory --reptype gz.msgs.Boolean --timeout 3000 '
+            f'      --req \'sdf_filename: "{mast_sdf}", name: "{mast_name}", '
+            f'      pose: {{position: {{x: {mast_x:.3f}, y: {mast_y:.3f}, z: 0.0}}}}\' >/dev/null 2>&1; '
+            f'    break; '
+            f'  fi; '
+            f'  sleep 0.5; '
+            f'done'
+        )
+        actions.append(
+            ExecuteProcess(
+                cmd=['bash', '-c', mast_cmd],
+                output='screen',
+                name=f'mooring_mast_{namespace}',
+            )
+        )
+
+        # SITL 飞艇专属：将 Gazebo 内飞艇实时气囊压强 (基准 800 Pa) 桥接至 ROS 2 外部恒压只读输入话题
+        gz_model_name = f'{profile["sim_model"]}_{inst_id}'
+        actions.append(
+            TimerAction(
+                period=3.5,
+                actions=[
+                    ExecuteProcess(
+                        cmd=[
+                            'ros2', 'run', 'usv_sim', 'gz_airship_pressure_bridge',
+                            '--ros-args',
+                            '-r', f'__ns:=/{namespace}',
+                            '-p', f'gz_world:={gz_world}',
+                            '-p', f'gz_model_name:={gz_model_name}',
+                            '-p', 'output_topic:=airship/external_pressure_pa',
+                        ],
+                        output='screen',
+                        name=f'gz_pressure_bridge_{namespace}',
+                    )
+                ],
+            )
+        )
+
+    wind_x_val = float(LaunchConfiguration('wind_x').perform(context).strip() or 0.0)
+    wind_y_val = float(LaunchConfiguration('wind_y').perform(context).strip() or 0.0)
+    wind_z_val = float(LaunchConfiguration('wind_z').perform(context).strip() or 0.0)
+
     # 通过独立子进程启动该载具的 ROS 2 控制 + 通信 + RL 推理节点
     usv_stack = ExecuteProcess(
         cmd=[
@@ -398,6 +459,8 @@ def _setup_agent(context, *args, **kwargs):
             f'spawn_offset_x:={spawn_x}',
             f'spawn_offset_y:={spawn_y}',
             f'spawn_offset_z:={spawn_z}',
+            f'airship_wind_est_x:={wind_x_val:.3f}',
+            f'airship_wind_est_y:={wind_y_val:.3f}',
             f'platform_mode:={platform_mode}',
             f'use_setpoint_6dof:={use_6dof}',
             f'vehicle_type:={vehicle_type}',
@@ -418,9 +481,6 @@ def _setup_agent(context, *args, **kwargs):
 
     actions.append(TimerAction(period=2.5, actions=[usv_stack]))
 
-    wind_x_val = float(LaunchConfiguration('wind_x').perform(context).strip() or 0.0)
-    wind_y_val = float(LaunchConfiguration('wind_y').perform(context).strip() or 0.0)
-    wind_z_val = float(LaunchConfiguration('wind_z').perform(context).strip() or 0.0)
     if abs(wind_x_val) > 1e-4 or abs(wind_y_val) > 1e-4 or abs(wind_z_val) > 1e-4:
         gz_bin = '/opt/ros/jazzy/opt/gz_tools_vendor/bin/gz'
         if not os.path.isfile(gz_bin):

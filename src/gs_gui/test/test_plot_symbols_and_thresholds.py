@@ -28,8 +28,10 @@ from gs_gui.navigation_handler import NavigationHandler
 from gs_gui.ground_station_node import GroundStationNode
 from gs_gui.usv_plot_window import (
     UsvPlotWindow,
+    extract_fresh_wind_estimate,
     extract_usv_function_badges,
     resolve_usv_reach_xy_m,
+    wind_speed_color_hex,
 )
 
 
@@ -59,7 +61,7 @@ def _make_local_pos(enu_x=0.0, enu_y=0.0, enu_z=0.0):
         ('usv_diff', '2d', 0.8, 0.0),
         ('flying_sphere', '3d', 1.5, 0.8),
         ('bionic_dolphin', '3d', 2.8, 1.2),
-        ('bionic_airship', '3d', 8.0, 2.5),
+        ('bionic_airship', '3d', 15.0, 8.0),
     ],
 )
 def test_per_airframe_arrival_thresholds_and_online_override(
@@ -231,15 +233,15 @@ def test_extract_usv_function_badges_and_offscreen_3d_2d_rendering(qapp):
             'yaw': -0.7,
             'battery_percentage': 15.0,
             'battery_voltage': 22.1,
-            'reach_xy_threshold': 8.0,
-            'reach_z_threshold': 2.5,
+            'reach_xy_threshold': 15.0,
+            'reach_z_threshold': 8.0,
             'excluded_from_cluster': True,
             'nav_target_cache': {
                 'x': -30.0,
                 'y': 25.0,
                 'z': 15.0,
                 'reached': False,
-                'reach_xy_threshold': 8.0,
+                'reach_xy_threshold': 15.0,
             },
         },
         {
@@ -284,7 +286,7 @@ def test_extract_usv_function_badges_and_offscreen_3d_2d_rendering(qapp):
     assert 'flight_takeoff' in kinds_2
     assert 'role_departed' in kinds_2
     assert 'alert_battery' in kinds_2
-    assert resolve_usv_reach_xy_m(fleet[1], fleet[1]['nav_target_cache']) == pytest.approx(8.0)
+    assert resolve_usv_reach_xy_m(fleet[1], fleet[1]['nav_target_cache']) == pytest.approx(15.0)
 
     # 3) Verify badge extraction for protection-locked + failsafe dolphin USV_03
     b3 = extract_usv_function_badges(fleet[2], blink_on=True)
@@ -315,7 +317,7 @@ def test_extract_usv_function_badges_and_offscreen_3d_2d_rendering(qapp):
     assert 'usv_01' in win.artists['usv_lock_badges']
     assert 'usv_01' in win.artists['nav_reach_circles']
     assert win.artists['nav_reach_circles']['usv_01'].get_radius() == pytest.approx(0.8)
-    assert win.artists['nav_reach_circles']['usv_02'].get_radius() == pytest.approx(8.0)
+    assert win.artists['nav_reach_circles']['usv_02'].get_radius() == pytest.approx(15.0)
 
     # Toggle symbols off and verify clean hide
     win._on_toggle_status_symbols(False)
@@ -323,6 +325,114 @@ def test_extract_usv_function_badges_and_offscreen_3d_2d_rendering(qapp):
     assert win.artists['usv_lock_badges']['usv_01'].get_visible() is False
     assert win.artists['nav_reach_circles']['usv_01'].get_visible() is False
     win.close()
+
+
+def test_airship_sitl_profile_reach_thresholds_r15m():
+    """Verify SITL launch profile for bionic_airship uses R15m / Z8m (not legacy R8m)."""
+    import importlib.util
+    from pathlib import Path
+
+    launch_path = Path(__file__).resolve().parents[2] / 'usv_bringup' / 'launch' / 'usv_sitl_agent_launch.py'
+    spec = importlib.util.spec_from_file_location('usv_sitl_agent_launch_test', str(launch_path))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    prof = mod.VEHICLE_PROFILES['bionic_airship']
+    assert float(prof['reach_xy']) == pytest.approx(15.0)
+    assert float(prof['reach_z']) == pytest.approx(8.0)
+
+
+def test_airship_pause_and_stop_keep_offboard_hover():
+    """Verify bionic_airship stays in OFFBOARD smart wind hover on pause/stop while non-airships enter HOLD."""
+    import queue
+    from std_msgs.msg import Bool
+    from px4_msgs.msg import VehicleStatus
+    from gs_gui.cluster_controller import ClusterController, ClusterTaskState
+    from usv_control.usv_control_node import UsvControlPx4Node
+
+    # 1) Ground station ClusterController: pause & stop should NOT switch bionic_airship to PX4 HOLD
+    mode_calls = []
+    emitted_status = []
+    cancel_pub = object()
+    stop_pub_airship = object()
+    stop_pub_boat = object()
+
+    fake_node = types.SimpleNamespace(
+        usv_states={
+            'usv_01': {'vehicle_type': 'bionic_airship'},
+            'usv_02': {'vehicle_type': 'usv_diff'},
+        },
+        _usv_vehicle_type={'usv_01': 'bionic_airship', 'usv_02': 'usv_diff'},
+        _usv_nav_target_cache={'usv_01': {'x': 100.0}, 'usv_02': {'x': 10.0}},
+        usv_manager=types.SimpleNamespace(
+            cancel_navigation_pubs={'usv_01': cancel_pub},
+            stop_navigation_pubs={'usv_01': stop_pub_airship, 'usv_02': stop_pub_boat},
+        ),
+        publish_queue=queue.Queue(),
+        command_processor=types.SimpleNamespace(
+            _set_mode_for_usvs=lambda ids, mode: mode_calls.append((list(ids), mode))
+        ),
+        ros_signal=types.SimpleNamespace(
+            nav_status_update=types.SimpleNamespace(emit=lambda uid, st: emitted_status.append((uid, st))),
+            cluster_progress_update=types.SimpleNamespace(emit=lambda *a, **k: None),
+        ),
+        current_targets=[],
+        run_step=0,
+        usv_target_number=0,
+        max_step=0,
+        get_logger=lambda: types.SimpleNamespace(info=lambda *a: None, warn=lambda *a: None, error=lambda *a: None),
+    )
+
+    ctrl = ClusterController.__new__(ClusterController)
+    ctrl.node = fake_node
+    ctrl._state = ClusterTaskState.RUNNING
+    ctrl._ack_states = {}
+    ctrl._cluster_start_time = None
+    ctrl._set_state = lambda st, reason='': setattr(ctrl, '_state', st)
+    ctrl._emit_current_progress = lambda *a, **k: None
+
+    ctrl.pause_cluster_task()
+    assert mode_calls == [(['usv_02'], 'HOLD')]
+    queued_pause = []
+    while not fake_node.publish_queue.empty():
+        queued_pause.append(fake_node.publish_queue.get_nowait())
+    assert len(queued_pause) == 1 and queued_pause[0][0] is cancel_pub and queued_pause[0][1].data is True
+
+    # Stop / reset should also keep bionic_airship out of PX4 HOLD
+    mode_calls.clear()
+    ctrl._reset_cluster_task(ClusterTaskState.IDLE, '手动停止', cancel_active=True)
+    assert mode_calls == [(['usv_02'], 'HOLD')]
+
+    # 2) Onboard UsvControlPx4Node.clear_target_callback keeps/locks loiter center for airborne airship
+    ctrl_node = UsvControlPx4Node.__new__(UsvControlPx4Node)
+    ctrl_node.vehicle_type = 'bionic_airship'
+    ctrl_node._protection_locked = False
+    ctrl_node._flight_action = None
+    ctrl_node.target_position = object()
+    ctrl_node.avoidance_position = object()
+    ctrl_node.target_active = True
+    ctrl_node.current_goal_id = 7
+    ctrl_node._idle_hold_ned = [1.0, 2.0, -15.0, 0.0]
+    ctrl_node._airship_loiter_center = None
+    ctrl_node._airship_loiter_heading = 0.0
+    ctrl_node.spawn_offset_z = 0.0
+    ctrl_node.vehicle_status = types.SimpleNamespace(arming_state=int(VehicleStatus.ARMING_STATE_ARMED))
+    ctrl_node.current_position = types.SimpleNamespace(
+        xy_valid=True, z_valid=True, x=20.0, y=-15.0, z=-15.0, heading=0.5
+    )
+    ctrl_node._current_enu_z = lambda: 15.0
+    ctrl_node._set_barrel_rolling_state = lambda *a, **k: None
+    ctrl_node.get_logger = lambda: types.SimpleNamespace(info=lambda *a: None)
+
+    ctrl_node.clear_target_callback(Bool(data=True))
+    assert ctrl_node.target_active is False
+    assert ctrl_node.current_goal_id is None
+    assert ctrl_node._airship_loiter_center == pytest.approx([20.0, -15.0, -15.0])
+
+    # Existing arrival loiter center should be preserved when stop_navigation arrives right after goal completion
+    ctrl_node._airship_loiter_center = [50.0, 60.0, -20.0]
+    ctrl_node.clear_target_callback(Bool(data=True))
+    assert ctrl_node._airship_loiter_center == pytest.approx([50.0, 60.0, -20.0])
 
 
 def test_dolphin_roll_xml_trigger_progress_and_preview_ring(qapp):
@@ -416,5 +526,59 @@ def test_dolphin_active_barrel_roll_ui_badge_and_3d_2d_ring(qapp):
     assert win.artists['usv_roll_rings']['usv_02'].get_visible() is False
     assert '[翻滚+]' not in win.artists['usv_labels']['usv_02'].get_text()
     win.close()
+
+
+def test_airship_wind_arrows_in_3d_and_2d_plot(qapp):
+    """Verify wind estimate extraction, Beaufort color grading, and 3D/2D wind arrows rendering & toggle."""
+    import time
+    airship_state = {
+        'namespace': 'usv_01',
+        'connected': True,
+        'fc_connected': True,
+        'vehicle_type': 'bionic_airship',
+        'platform_mode': '3d',
+        'armed': True,
+        'mode': 'OFFBOARD',
+        'position': {'x': 10.0, 'y': 20.0, 'z': 25.0},
+        'velocity': {'linear': {'x': 8.0, 'y': 2.0, 'z': 0.0}},
+        'yaw': 0.3,
+        'wind_estimate': {
+            'wx': 6.0,
+            'wy': 6.0,
+            'wz': 0.2,
+            'stamp': time.monotonic(),
+        },
+    }
+    w = extract_fresh_wind_estimate(airship_state)
+    assert w is not None and w['speed'] == pytest.approx(8.485, abs=0.02)
+    assert w['dir_deg'] == pytest.approx(45.0, abs=0.5)
+    assert wind_speed_color_hex(w['speed']) == '#FF7043'
+    assert wind_speed_color_hex(2.0) == '#26C6DA'
+
+    win = UsvPlotWindow(lambda: [airship_state])
+    win.resize(960, 680)
+    win.show()
+    qapp.processEvents()
+
+    # 3D render with wind arrows enabled
+    win.update_plot()
+    pix_3d = win.canvas_3d.grab()
+    assert not pix_3d.isNull()
+
+    # 2D render with wind arrows enabled
+    win.set_view_mode('2d')
+    qapp.processEvents()
+    win.update_plot()
+    assert 'usv_01' in win.artists['usv_wind_arrows']
+    assert win.artists['usv_wind_arrows']['usv_01'].get_visible() is True
+    assert '8.5m/s' in win.artists['usv_wind_labels']['usv_01'].get_text()
+
+    # Toggle wind arrows off
+    win._on_toggle_wind_arrows(False)
+    win.update_plot()
+    assert win.artists['usv_wind_arrows']['usv_01'].get_visible() is False
+    assert win.artists['usv_wind_labels']['usv_01'].get_visible() is False
+    win.close()
+
 
 

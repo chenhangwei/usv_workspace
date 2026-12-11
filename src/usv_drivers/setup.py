@@ -37,6 +37,7 @@ modules, and motor controllers.""",
             'usv_ultrasonic_node = usv_drivers.usv_ultrasonic_node:main',
             'usv_su04_node = usv_drivers.usv_su04_node:main',
             'usv_ultrasonic_radar_node = usv_drivers.usv_ultrasonic_radar_node:main',
+            'airship_pressure_node = usv_drivers.airship_pressure_node:main',
         ],
     },
     classifiers=[

@@ -10,11 +10,12 @@
 """
 
 import math
+from typing import Optional
 import rclpy
 from rclpy.node import Node
 from rclpy.duration import Duration
 from rclpy.qos import QoSProfile, QoSReliabilityPolicy, QoSHistoryPolicy, QoSDurabilityPolicy
-from geometry_msgs.msg import PoseStamped, TwistStamped
+from geometry_msgs.msg import PoseStamped, TwistStamped, Vector3Stamped
 from std_msgs.msg import Bool, Float32, String
 import json
 import time
@@ -24,6 +25,7 @@ from px4_msgs.msg import (
     TrajectorySetpoint,
     VehicleCommand,
     VehicleLocalPosition,
+    VehicleGlobalPosition,
     VehicleStatus,
     OffboardControlMode,
 )
@@ -32,11 +34,22 @@ try:
 except ImportError:
     TrajectorySetpoint6dof = None
 
-# 自定义接口（地面站导航目标 / 姿态动作指令）
+# 自定义接口（地面站导航目标 / 姿态动作指令 / 飞艇囊压）
 from common_interfaces.msg import NavigationGoal, NavigationFeedback, NavigationResult, NavigationAck, AttitudeCommand
+try:
+    from common_interfaces.msg import AirshipEnvelopeStatus
+except ImportError:
+    AirshipEnvelopeStatus = None
 
 # 导入 common_utils 工具
-from common_utils import ParamLoader, ParamValidator
+from common_utils import GeoUtils, ParamLoader, ParamValidator
+from .airship_pressure_controller import (
+    EnvelopePressureConfig,
+    EnvelopePressureDecision,
+    EnvelopePressureGovernor,
+    PRESSURE_STATE_NORMAL,
+)
+from .airship_terrain_guard import AirshipTerrainGuard, TerrainGuardConfig, TerrainGuardDecision
 from .rl_policy.hetero_3d import enforce_airframe_turn_kinematics, get_vehicle_spec
 
 
@@ -147,7 +160,7 @@ class UsvControlPx4Node(Node):
 
         # 按机架尺度与最小转弯半径补全默认到点阈值（<=0 或未显式配置时自动生效）
         self._default_xy_by_type = {
-            'bionic_airship': 8.0,
+            'bionic_airship': 15.0,
             'bionic_dolphin': 2.8,
             'flying_sphere': 1.5,
             'vector_sphere': 1.5,
@@ -155,7 +168,7 @@ class UsvControlPx4Node(Node):
             'usv_diff': 0.8,
         }
         self._default_z_by_type = {
-            'bionic_airship': 2.5,
+            'bionic_airship': 8.0,
             'bionic_dolphin': 1.2,
             'flying_sphere': 0.8,
             'vector_sphere': 0.8,
@@ -215,7 +228,15 @@ class UsvControlPx4Node(Node):
         self.declare_parameter('airship_loiter_pattern', 'orbit')       # 'orbit' (O形) | 'figure8' (8字形)
         self.declare_parameter('airship_loiter_radius', 35.0)           # 盘旋半径 (m，匹配真实偏航角速度规整盘旋)
         self.declare_parameter('airship_loiter_speed', 5.0)             # 盘旋巡航空速 (~18 km/h 低油门节能待命)
-        self.declare_parameter('airship_stol_transition_z', 4.8)        # 垂直离地/螺旋气动爬降切换净空高度 (m)
+        self.declare_parameter('airship_wind_energy_opt', True)         # 启用风场节能待命（大风迎风风标悬停 + 微风紧凑盘旋）
+        self.declare_parameter('airship_wind_est_x', 0.0)               # 环境风速估计 ENU X (m/s)
+        self.declare_parameter('airship_wind_est_y', 0.0)               # 环境风速估计 ENU Y (m/s)
+        self.declare_parameter('airship_loiter_min_airspeed', 4.5)      # 顺风段维持 X 尾翼高效动压的最小空速 (m/s)
+        self.declare_parameter('airship_weathervane_enter_wind', 3.8)   # 进入迎风风标节能悬停的风速阈值 (m/s)
+        self.declare_parameter('airship_weathervane_exit_wind', 2.0)    # 退出迎风悬停恢复盘旋的风速迟滞阈值 (m/s)
+        self.declare_parameter('airship_hold_z_deadband', 1.8)          # 飞艇悬停定高节能死区 (m，死区内零垂向推力/零俯仰休眠)
+        self.declare_parameter('airship_use_rl_hold', True)             # 优先使用专职智能风场驻留 RL 模型（未加载/超时自动回退规则兜底）
+        self.declare_parameter('airship_stol_transition_z', 6.0)        # 垂直离地/螺旋气动爬降切换净空高度 (m，留足离地垂直过渡)
         self.declare_parameter('airship_vertical_climb_speed', 0.45)    # 极省电垂直离地速度 (m/s)
         self.declare_parameter('airship_vertical_descent_speed', 0.35)  # 轻柔垂直落地速度 (m/s)
 
@@ -223,9 +244,62 @@ class UsvControlPx4Node(Node):
         self.airship_loiter_pattern = raw_loiter_pat if raw_loiter_pat in ('orbit', 'figure8') else 'orbit'
         self._airship_loiter_radius = max(10.0, float(self.get_parameter('airship_loiter_radius').value))
         self._airship_loiter_speed = max(0.8, float(self.get_parameter('airship_loiter_speed').value))
+        raw_wind_opt = self.get_parameter('airship_wind_energy_opt').value
+        self.airship_wind_energy_opt = (
+            raw_wind_opt.strip().lower() in ('1', 'true', 'yes', 'on')
+            if isinstance(raw_wind_opt, str) else bool(raw_wind_opt)
+        )
+        self.airship_wind_est_x = float(self.get_parameter('airship_wind_est_x').value)
+        self.airship_wind_est_y = float(self.get_parameter('airship_wind_est_y').value)
+        self.airship_loiter_min_airspeed = max(2.5, float(self.get_parameter('airship_loiter_min_airspeed').value))
+        self.airship_weathervane_enter_wind = max(2.0, float(self.get_parameter('airship_weathervane_enter_wind').value))
+        self.airship_weathervane_exit_wind = max(
+            0.5,
+            min(self.airship_weathervane_enter_wind - 0.5, float(self.get_parameter('airship_weathervane_exit_wind').value)),
+        )
+        self.airship_hold_z_deadband = max(0.0, float(self.get_parameter('airship_hold_z_deadband').value))
+        raw_rl_hold = self.get_parameter('airship_use_rl_hold').value
+        self.airship_use_rl_hold = (
+            raw_rl_hold.strip().lower() in ('1', 'true', 'yes', 'on')
+            if isinstance(raw_rl_hold, str) else bool(raw_rl_hold)
+        )
         self.airship_stol_transition_z = max(2.5, float(self.get_parameter('airship_stol_transition_z').value))
         self.airship_vertical_climb_speed = max(0.15, float(self.get_parameter('airship_vertical_climb_speed').value))
         self.airship_vertical_descent_speed = max(0.15, float(self.get_parameter('airship_vertical_descent_speed').value))
+
+        # 飞艇专属能力开关（仅 bionic_airship 生效，其他机架强制关闭且零开销）
+        self.declare_parameter('enable_envelope_pressure_control', True)
+        self.declare_parameter('enable_terrain_avoidance', True)
+        self.declare_parameter('terrain_clearance_m', 25.0)
+        self.declare_parameter('terrain_map_dir', '')
+        self._is_airship = (self.vehicle_type in ('bionic_airship', 'airship'))
+        raw_ep_en = self.get_parameter('enable_envelope_pressure_control').value
+        raw_ta_en = self.get_parameter('enable_terrain_avoidance').value
+        _ep_flag = raw_ep_en.strip().lower() in ('1', 'true', 'yes', 'on') if isinstance(raw_ep_en, str) else bool(raw_ep_en)
+        _ta_flag = raw_ta_en.strip().lower() in ('1', 'true', 'yes', 'on') if isinstance(raw_ta_en, str) else bool(raw_ta_en)
+        self.enable_envelope_pressure_control = bool(self._is_airship and _ep_flag)
+        self.enable_terrain_avoidance = bool(self._is_airship and _ta_flag)
+        self._envelope_governor = EnvelopePressureGovernor(EnvelopePressureConfig()) if self.enable_envelope_pressure_control else None
+        self._envelope_status_msg = None
+        self._envelope_status_mono = 0.0
+        self._envelope_ever_valid = False
+        self._pos_z_ramp_enu = None
+        self._airship_prev_vz_enu = 0.0        # 上周期实际输出的飞艇垂向速度 (ENU m/s)，用于调节升降速度变化率 dvz/dt
+        self._current_goal_global = None       # (lat, lon, alt_amsl) | None
+        self._goal_terrain_avoidance = True
+        self._global_position = None
+        self._last_terrain_decision = TerrainGuardDecision()
+        self._last_terrain_eval_mono = 0.0
+        if self.enable_terrain_avoidance:
+            from common_utils.terrain_map import OfflineTerrainManager
+            t_dir = str(self.get_parameter('terrain_map_dir').value or '').strip() or None
+            t_clr = max(5.0, float(self.get_parameter('terrain_clearance_m').value))
+            self._terrain_guard = AirshipTerrainGuard(
+                terrain_manager=OfflineTerrainManager(map_dir=t_dir),
+                config=TerrainGuardConfig(clearance_m=t_clr),
+            )
+        else:
+            self._terrain_guard = None
 
         # 非完整单向推进载体（无倒车，需防止近点打转）
         self.is_forward_only_vehicle = self.vehicle_type in ('bionic_airship', 'bionic_dolphin')
@@ -316,6 +390,22 @@ class UsvControlPx4Node(Node):
             self.local_position_callback,
             qos_px4
         )
+
+        # 仅飞艇机架订阅全球卫星定位（用于三维地形避障）及气囊气压状态（用于升降速率-囊压耦合）
+        if self._is_airship:
+            self.global_pos_sub = self.create_subscription(
+                VehicleGlobalPosition,
+                'fmu/out/vehicle_global_position',
+                self._global_position_callback,
+                qos_px4,
+            )
+        if self.enable_envelope_pressure_control and AirshipEnvelopeStatus is not None:
+            self.envelope_status_sub = self.create_subscription(
+                AirshipEnvelopeStatus,
+                'airship/envelope_status',
+                self._envelope_status_callback,
+                qos_reliable,
+            )
         
         # 注意：PX4 v1.15+ 发布的是 vehicle_status_v1 话题
         self.status_sub = self.create_subscription(
@@ -468,6 +558,23 @@ class UsvControlPx4Node(Node):
             self.rl_cmd_callback,
             qos_rl,
         )
+        self.rl_hold_cmd_sub = self.create_subscription(
+            TwistStamped,
+            'rl_policy/hold_cmd_vel',
+            self.rl_hold_cmd_callback,
+            qos_rl,
+        )
+        self.airship_loiter_anchor_pub = self.create_publisher(
+            PoseStamped,
+            'airship/loiter_anchor',
+            qos_rl,
+        )
+        self.rl_wind_est_sub = self.create_subscription(
+            Vector3Stamped,
+            'rl_policy/wind_estimate',
+            self.rl_wind_est_callback,
+            qos_reliable,
+        )
         self.raw_cmd_pub = self.create_publisher(TwistStamped, 'velocity_controller/raw_cmd', qos_rl)
         self.final_cmd_pub = self.create_publisher(TwistStamped, 'velocity_controller/final_cmd', qos_rl)
 
@@ -491,12 +598,18 @@ class UsvControlPx4Node(Node):
         self._goal_reach_z_threshold = None
         self._rl_cmd_msg = None                # 最新 RL 速度动作 (TwistStamped)
         self._rl_cmd_mono_time = 0.0
+        self._rl_hold_cmd_msg = None           # 最新飞艇智能驻留 RL 动作 (TwistStamped)
+        self._rl_hold_cmd_mono_time = 0.0
         self._integrated_yaw_ned = None        # 3D 载体 RL 角速度积分航向
         self._idle_hold_ned = None             # 空闲悬停锚点 [x, y, z, yaw_ned]
         self._airship_loiter_center = None     # 飞艇盘旋中心 [x_ned, y_ned, z_ned]
         self._airship_loiter_heading = 0.0     # 8字形盘旋主轴方向 (NED rad)
         self._airship_fig8_lobe = 1            # 8字形当前叶 (+1 / -1)
         self._airship_fig8_in_center = False   # 8字形中心穿越去抖标志
+        self._airship_weathervane_active = False       # 大风迎风风标节能悬停模式标志
+        self._airship_weathervane_enter_since = None   # 满足强风进入条件的起始单调时间
+        self._airship_weathervane_exit_since = None    # 满足微风退出条件的起始单调时间
+        self._airship_weathervane_calm_since = None    # 迎风悬停中持续无风后推的起始时间
         self._airship_takeoff_aero_phase = False   # 飞艇两段式起飞是否已进入水平螺旋气动爬升段
         self._airship_land_vertical_phase = False  # 飞艇两段式降落是否已进入最终垂直落地段
 
@@ -583,12 +696,7 @@ class UsvControlPx4Node(Node):
         )
 
     def local_position_callback(self, msg: VehicleLocalPosition):
-        """
-        本地位置回调
-        
-        Args:
-            msg (VehicleLocalPosition): PX4 本地位置消息
-        """
+        """本地位置回调"""
         self.current_position = msg
         
         # 检查位置是否有效
@@ -598,6 +706,97 @@ class UsvControlPx4Node(Node):
                 self.get_logger().info(
                     f'✅ 本地位置有效: ({msg.x:.2f}, {msg.y:.2f}, {msg.z:.2f})'
                 )
+
+    def _global_position_callback(self, msg: VehicleGlobalPosition):
+        """飞艇专属：PX4 融合卫星全球位置回调 (WGS84 经纬高 AMSL)"""
+        self._global_position = msg
+
+    def _envelope_status_callback(self, msg):
+        """飞艇专属：外部恒压系统实时压强与允许升降变化率回调"""
+        self._envelope_status_msg = msg
+        self._envelope_status_mono = time.monotonic()
+        if bool(getattr(msg, 'sensor_valid', False)):
+            self._envelope_ever_valid = True
+
+    def _get_airship_pressure_decision(self) -> EnvelopePressureDecision:
+        """获取当前飞艇囊压安全升降门控决策（仅 bionic_airship 且启用时生效）。"""
+        if not self.enable_envelope_pressure_control or self._envelope_governor is None:
+            return EnvelopePressureDecision(
+                pressure_state=PRESSURE_STATE_NORMAL,
+                max_safe_climb_speed=10.0,
+                max_safe_descent_speed=10.0,
+                max_climb_accel=5.0,
+                max_descent_accel=5.0,
+                emergency_descent_speed=0.0,
+                thruster_authority_scale=1.0,
+                status_text='未启用囊压限速',
+            )
+        now_m = time.monotonic()
+        if not self._envelope_ever_valid:
+            # 外部恒压系统尚未接入有效数据时：按标称安全速度与变化率运行，不阻断常规飞行
+            return self._envelope_governor.evaluate(
+                self._envelope_governor.cfg.target_pa, 0.0, sensor_valid=True
+            )
+        if self._envelope_status_msg is None or (now_m - self._envelope_status_mono) > 3.0:
+            # 外部恒压系统曾接入但运行中超时断连：按保守限速与限加速度保护气囊
+            return self._envelope_governor.evaluate(float('nan'), 0.0, sensor_valid=False)
+        es = self._envelope_status_msg
+        return self._envelope_governor.evaluate(
+            diff_pressure_pa=float(getattr(es, 'differential_pressure_pa', 500.0)),
+            pressure_rate_pa_s=float(getattr(es, 'pressure_rate_pa_s', 0.0)),
+            sensor_valid=bool(getattr(es, 'sensor_valid', False)),
+        )
+
+    def _get_airship_terrain_decision(self, max_safe_climb_speed: float) -> TerrainGuardDecision:
+        """飞艇专属：以 5Hz 周期评估卫星定位前方三维地形/铁塔走廊高度避障。"""
+        if (
+            not self.enable_terrain_avoidance
+            or not self._goal_terrain_avoidance
+            or self._terrain_guard is None
+            or self._global_position is None
+            or not bool(getattr(self._global_position, 'lat_lon_valid', False))
+        ):
+            return TerrainGuardDecision(terrain_available=False)
+
+        now_m = time.monotonic()
+        dt = now_m - self._last_terrain_eval_mono
+        if dt < 0.2:
+            return self._last_terrain_decision
+        self._last_terrain_eval_mono = now_m
+
+        gp = self._global_position
+        cur_lat = float(gp.lat)
+        cur_lon = float(gp.lon)
+        cur_alt_amsl = float(gp.alt) if bool(getattr(gp, 'alt_valid', False)) else (self._current_enu_z() or 0.0)
+        vx_east = float(self.current_position.vy) if (self.current_position is not None and math.isfinite(float(self.current_position.vy))) else 0.0
+        vy_north = float(self.current_position.vx) if (self.current_position is not None and math.isfinite(float(self.current_position.vx))) else 0.0
+        t_lat = self._current_goal_global[0] if self._current_goal_global else None
+        t_lon = self._current_goal_global[1] if self._current_goal_global else None
+
+        self._last_terrain_decision = self._terrain_guard.evaluate(
+            cur_lat=cur_lat,
+            cur_lon=cur_lon,
+            cur_alt_amsl=cur_alt_amsl,
+            vx_east=vx_east,
+            vy_north=vy_north,
+            target_lat=t_lat,
+            target_lon=t_lon,
+            max_safe_climb_speed=max_safe_climb_speed,
+            dt=min(1.0, max(0.05, dt)),
+        )
+        return self._last_terrain_decision
+
+    def _amsl_to_enu_z(self, alt_amsl: float) -> Optional[float]:
+        """利用飞控当前 EKF 原点 ref_alt 将海拔 AMSL 转换为本机世界 ENU Z。"""
+        if self.current_position is not None and bool(getattr(self.current_position, 'z_global', False)):
+            ref_alt = float(getattr(self.current_position, 'ref_alt', 0.0))
+            if math.isfinite(ref_alt):
+                return float(alt_amsl) - ref_alt + self.spawn_offset_z
+        if self._global_position is not None and bool(getattr(self._global_position, 'alt_valid', False)):
+            cur_z = self._current_enu_z()
+            if cur_z is not None:
+                return cur_z + (float(alt_amsl) - float(self._global_position.alt))
+        return None
 
     def status_callback(self, msg: VehicleStatus):
         """
@@ -910,6 +1109,17 @@ class UsvControlPx4Node(Node):
             'barrel_rolling': bool(self._barrel_rolling_active),
             'barrel_roll_dir': int(self._barrel_roll_dir) if self._barrel_rolling_active else 0,
         }
+        if self._is_airship:
+            td = self._last_terrain_decision
+            payload['terrain_avoidance_enabled'] = bool(self.enable_terrain_avoidance)
+            payload['terrain_avoidance_active'] = bool(td.active)
+            payload['terrain_orbit_climb'] = bool(td.require_orbit_climb)
+            payload['terrain_obstacle_label'] = str(td.obstacle_label or '')
+            payload['terrain_min_safe_alt_amsl'] = round(float(td.min_safe_alt_amsl), 1) if td.min_safe_alt_amsl > -1e5 else None
+            payload['envelope_pressure_control_enabled'] = bool(self.enable_envelope_pressure_control)
+            if self._envelope_status_msg is not None:
+                payload['envelope_diff_pressure_pa'] = round(float(self._envelope_status_msg.differential_pressure_pa), 1)
+                payload['envelope_pressure_state'] = int(self._envelope_status_msg.pressure_state)
         msg = String()
         msg.data = json.dumps(payload, ensure_ascii=False)
         self.flight_state_pub.publish(msg)
@@ -983,6 +1193,13 @@ class UsvControlPx4Node(Node):
             # 平滑垂直下降：目标高度略低于 land_z (land_z - 0.10m) 以确保干净利落穿过阈值触发锁桨
             step_dt = 1.0 / max(1.0, float(self.publish_rate))
             desc_spd = self.airship_vertical_descent_speed if self.vehicle_type == 'bionic_airship' else self.vertical_descent_speed
+            if self.enable_envelope_pressure_control and self._envelope_governor is not None:
+                p_dec = self._get_airship_pressure_decision()
+                reg_vz = self._envelope_governor.regulate_vertical_velocity_enu(
+                    -desc_spd, self._airship_prev_vz_enu, step_dt, p_dec
+                )
+                self._airship_prev_vz_enu = reg_vz
+                desc_spd = max(0.0, -reg_vz)
             if not hasattr(self, '_land_ramp_enu_z') or self._land_ramp_enu_z is None:
                 self._land_ramp_enu_z = cur_enu_z
             self._land_ramp_enu_z = max(land_z - 0.10, self._land_ramp_enu_z - desc_spd * step_dt)
@@ -1064,16 +1281,28 @@ class UsvControlPx4Node(Node):
                     )
                     return
 
-            # 平滑垂直爬升斜坡（飞艇采用 0.45m/s 低速极省电离地）
+            # 平滑垂直爬升斜坡（飞艇采用低速极省电离地，并按专用压控实时压强调节速度与变化率 dvz/dt）
             step_dt = 1.0 / max(1.0, float(self.publish_rate))
             climb_spd = self.airship_vertical_climb_speed if self.vehicle_type == 'bionic_airship' else self.vertical_climb_speed
             desc_spd = self.airship_vertical_descent_speed if self.vehicle_type == 'bionic_airship' else self.vertical_descent_speed
             if not hasattr(self, '_takeoff_ramp_enu_z') or self._takeoff_ramp_enu_z is None:
                 self._takeoff_ramp_enu_z = cur_enu_z
-            if self._takeoff_ramp_enu_z < target_z:
-                self._takeoff_ramp_enu_z = min(target_z, self._takeoff_ramp_enu_z + climb_spd * step_dt)
+            if self.enable_envelope_pressure_control and self._envelope_governor is not None:
+                p_dec = self._get_airship_pressure_decision()
+                des_vz = climb_spd if self._takeoff_ramp_enu_z < target_z else -desc_spd
+                reg_vz = self._envelope_governor.regulate_vertical_velocity_enu(
+                    des_vz, self._airship_prev_vz_enu, step_dt, p_dec
+                )
+                self._airship_prev_vz_enu = reg_vz
+                if reg_vz >= 0.0:
+                    self._takeoff_ramp_enu_z = min(target_z, self._takeoff_ramp_enu_z + reg_vz * step_dt)
+                else:
+                    self._takeoff_ramp_enu_z = max(target_z, self._takeoff_ramp_enu_z + reg_vz * step_dt)
             else:
-                self._takeoff_ramp_enu_z = max(target_z, self._takeoff_ramp_enu_z - desc_spd * step_dt)
+                if self._takeoff_ramp_enu_z < target_z:
+                    self._takeoff_ramp_enu_z = min(target_z, self._takeoff_ramp_enu_z + climb_spd * step_dt)
+                else:
+                    self._takeoff_ramp_enu_z = max(target_z, self._takeoff_ramp_enu_z - desc_spd * step_dt)
             ned_ramp_z = self._enu_z_to_ned_z(self._takeoff_ramp_enu_z)
 
             offboard_msg = OffboardControlMode()
@@ -1164,6 +1393,19 @@ class UsvControlPx4Node(Node):
         self._rl_cmd_msg = msg
         self._rl_cmd_mono_time = time.monotonic()
 
+    def rl_hold_cmd_callback(self, msg: TwistStamped):
+        """接收飞艇专职智能风场驻留 RL 输出的速度指令 (linear.x=v_air_fwd, linear.z=vz_enu, angular.z=omega_enu)"""
+        self._rl_hold_cmd_msg = msg
+        self._rl_hold_cmd_mono_time = time.monotonic()
+
+    def rl_wind_est_callback(self, msg: Vector3Stamped):
+        """接收机载在线风估计器实时发布的 ENU 环境风速，供飞艇动态风场节能盘旋使用"""
+        wx = float(msg.vector.x)
+        wy = float(msg.vector.y)
+        if math.isfinite(wx) and math.isfinite(wy):
+            self.airship_wind_est_x = wx
+            self.airship_wind_est_y = wy
+
     def nav_goal_callback(self, msg: NavigationGoal):
         """
         导航目标回调（新版接口，来自地面站或本地编队跟随节点）
@@ -1198,17 +1440,52 @@ class UsvControlPx4Node(Node):
         )
         is_continuous_follow = str(getattr(msg, 'task_name', '')).startswith('formation_follow_')
 
-        # 提取 PoseStamped
-        self.target_position = msg.target_pose
+        # 提取 PoseStamped（若启用全球经纬高航点，则按飞控 EKF 参考原点高精度转换到局部坐标）
+        target_pose = msg.target_pose
+        use_global = bool(getattr(msg, 'use_global_position', False))
+        if use_global:
+            t_lat = float(getattr(msg, 'target_lat', 0.0))
+            t_lon = float(getattr(msg, 'target_lon', 0.0))
+            t_alt = float(getattr(msg, 'target_alt_amsl', 0.0))
+            self._current_goal_global = (t_lat, t_lon, t_alt)
+            self._goal_terrain_avoidance = bool(getattr(msg, 'enable_terrain_avoidance', True))
+            if (
+                self.current_position is not None
+                and bool(getattr(self.current_position, 'xy_global', False))
+            ):
+                ref_lat = float(self.current_position.ref_lat)
+                ref_lon = float(self.current_position.ref_lon)
+                ref_alt = float(self.current_position.ref_alt) if bool(getattr(self.current_position, 'z_global', False)) else 0.0
+                enu_xyz = GeoUtils.gps_to_xyz(t_lat, t_lon, t_alt, ref_lat, ref_lon, ref_alt)
+                converted = PoseStamped()
+                converted.header = target_pose.header
+                converted.pose.orientation = target_pose.pose.orientation
+                if self.coordinate_system == 'NED':
+                    converted.pose.position.x = float(enu_xyz['y']) + self.spawn_offset_y
+                    converted.pose.position.y = float(enu_xyz['x']) + self.spawn_offset_x
+                    converted.pose.position.z = float(-enu_xyz['z']) - self.spawn_offset_z
+                else:
+                    converted.pose.position.x = float(enu_xyz['x']) + self.spawn_offset_x
+                    converted.pose.position.y = float(enu_xyz['y']) + self.spawn_offset_y
+                    converted.pose.position.z = float(enu_xyz['z']) + self.spawn_offset_z
+                target_pose = converted
+        else:
+            self._current_goal_global = None
+            self._goal_terrain_avoidance = bool(getattr(msg, 'enable_terrain_avoidance', True))
+
+        self.target_position = target_pose
         self.target_active = True
         self._is_continuous_follow = is_continuous_follow
         self._idle_hold_ned = None
         self._airship_loiter_center = None
+        if not is_same_goal:
+            self._pos_z_ramp_enu = None
         
-        # 记录目标信息
+        # 记录目标信息（飞艇全球经纬高远距航点保底 1800s，避免长航程或山前爬高避障误判超时）
         self.current_goal_id = msg.goal_id
         self.goal_start_time = self.get_clock().now()
-        self.goal_timeout = msg.timeout if msg.timeout > 0 else 300.0
+        default_to = 1800.0 if (self._is_airship and use_global) else 300.0
+        self.goal_timeout = max(default_to, float(msg.timeout)) if msg.timeout > 0 else default_to
         self.enable_yaw = bool(getattr(msg, 'enable_yaw', False))
         if not is_same_goal:
             self._integrated_yaw_ned = None
@@ -1256,6 +1533,35 @@ class UsvControlPx4Node(Node):
         distance = self._calculate_distance_to_target()
         self._send_nav_feedback(distance if distance else 0.0)
 
+    def _check_and_complete_goal_arrival(self) -> bool:
+        """高频 (20Hz) 目标到达实时检测：避免高速飞艇 (10~17m/s) 在 1Hz 采样间隙穿圈漏判。"""
+        if not self.target_active or self.current_goal_id is None:
+            return False
+        if getattr(self, '_is_continuous_follow', False):
+            return False
+        if not self._is_target_reached():
+            return False
+
+        if self.vehicle_type == 'bionic_airship' and self.target_position is not None:
+            tp = self.target_position.pose.position
+            if self.coordinate_system == 'NED':
+                lx = float(tp.x) - self.spawn_offset_y
+                ly = float(tp.y) - self.spawn_offset_x
+                lz = float(tp.z) + self.spawn_offset_z
+            else:
+                lx = float(tp.y) - self.spawn_offset_y
+                ly = float(tp.x) - self.spawn_offset_x
+                lz = -(float(tp.z) - self.spawn_offset_z)
+            self._airship_loiter_center = [lx, ly, lz]
+            self.get_logger().info(
+                f'🌀 飞艇到达目标，进入 O 形定高盘旋待命 (R={self._airship_loiter_radius:.1f}m, '
+                f'V={self._airship_loiter_speed:.1f}m/s, Z={-lz + self.spawn_offset_z:.1f}m)'
+            )
+        self._send_nav_result(True, '到达目标')
+        self.target_active = False
+        self.current_goal_id = None
+        return True
+
     def publish_nav_feedback(self):
         """
         定时发布导航反馈
@@ -1266,26 +1572,8 @@ class UsvControlPx4Node(Node):
         # 计算到目标的距离（用于反馈/ETA；2D=水平距离，3D=欧氏距离）
         distance = self._calculate_distance_to_target()
 
-        # 检查是否到达目标（编队持续跟随模式下不自动终结目标，由 formation_follower_node 持续驱动）
-        if not getattr(self, '_is_continuous_follow', False) and self._is_target_reached():
-            if self.vehicle_type == 'bionic_airship' and self.target_position is not None:
-                tp = self.target_position.pose.position
-                if self.coordinate_system == 'NED':
-                    lx = float(tp.x) - self.spawn_offset_y
-                    ly = float(tp.y) - self.spawn_offset_x
-                    lz = float(tp.z) + self.spawn_offset_z
-                else:
-                    lx = float(tp.y) - self.spawn_offset_y
-                    ly = float(tp.x) - self.spawn_offset_x
-                    lz = -(float(tp.z) - self.spawn_offset_z)
-                self._airship_loiter_center = [lx, ly, lz]
-                self.get_logger().info(
-                    f'🌀 飞艇到达目标，进入 O 形定高盘旋待命 (R={self._airship_loiter_radius:.1f}m, '
-                    f'V={self._airship_loiter_speed:.1f}m/s, Z={-lz + self.spawn_offset_z:.1f}m)'
-                )
-            self._send_nav_result(True, '到达目标')
-            self.target_active = False
-            self.current_goal_id = None
+        # 兜底检查是否到达目标（主检测已前移至 20Hz publish_setpoint）
+        if self._check_and_complete_goal_arrival():
             return
         
         # 检查超时
@@ -1537,7 +1825,9 @@ class UsvControlPx4Node(Node):
 
     def clear_target_callback(self, msg: Bool):
         """
-        清除目标点回调
+        清除目标点回调（兼作 stop_navigation / cancel_navigation 入口）。
+        对于已解锁在空中的 28m 仿生飞艇，不清空悬停锚点，而是保留已有锚点或以当前位置锁存，
+        确保在 OFFBOARD 模式下立即进入智能风场驻留/迎风悬停状态。
         
         Args:
             msg (Bool): 清除标志
@@ -1545,11 +1835,44 @@ class UsvControlPx4Node(Node):
         if msg.data:
             self.target_position = None
             self.avoidance_position = None
-            self._airship_loiter_center = None
             self.target_active = False
+            self.current_goal_id = None
             self._idle_hold_ned = None
             self._set_barrel_rolling_state(False, 0)
-            self.get_logger().info('🗑️ 目标点已清除')
+
+            is_armed = (
+                self.vehicle_status is not None
+                and int(self.vehicle_status.arming_state) == int(VehicleStatus.ARMING_STATE_ARMED)
+            )
+            cur_enu_z = self._current_enu_z()
+            airship_airborne = (
+                self.vehicle_type == 'bionic_airship'
+                and is_armed
+                and (not self._protection_locked)
+                and self._flight_action != 'land'
+                and self.current_position is not None
+                and bool(self.current_position.xy_valid)
+                and (cur_enu_z is not None and cur_enu_z > 2.0)
+            )
+            if airship_airborne:
+                if self._airship_loiter_center is None:
+                    cur_x = float(self.current_position.x)
+                    cur_y = float(self.current_position.y)
+                    cur_z = float(self.current_position.z) if bool(self.current_position.z_valid) else 0.0
+                    cur_yaw = (
+                        float(self.current_position.heading)
+                        if math.isfinite(float(self.current_position.heading))
+                        else 0.0
+                    )
+                    self._airship_loiter_center = [cur_x, cur_y, cur_z]
+                    self._airship_loiter_heading = cur_yaw
+                self.get_logger().info(
+                    f'🗑️ 目标点已清除，飞艇保持 OFFBOARD 进入智能风场悬停 '
+                    f'(锚点 Z={-self._airship_loiter_center[2] + self.spawn_offset_z:.1f}m)'
+                )
+            else:
+                self._airship_loiter_center = None
+                self.get_logger().info('🗑️ 目标点已清除')
 
     def _publish_airship_loiter_setpoint(self, center_ned, target_ned_z=None, pattern=None):
         """
@@ -1570,6 +1893,266 @@ class UsvControlPx4Node(Node):
         r_des = max(10.0, float(self._airship_loiter_radius))
         v_loiter = max(0.8, float(self._airship_loiter_speed))
         pat = (pattern or self.airship_loiter_pattern or 'orbit').lower()
+
+        cur_vn = float(self.current_position.vx) if math.isfinite(float(self.current_position.vx)) else 0.0
+        cur_ve = float(self.current_position.vy) if math.isfinite(float(self.current_position.vy)) else 0.0
+        cur_spd_xy = math.hypot(cur_vn, cur_ve)
+        v_fwd_gnd = cur_vn * math.cos(cur_yaw) + cur_ve * math.sin(cur_yaw)
+
+        wn = float(self.airship_wind_est_y)  # ENU Y -> NED North
+        we = float(self.airship_wind_est_x)  # ENU X -> NED East
+        wind_mag = math.hypot(wn, we)
+        w_along = wn * math.cos(cur_yaw) + we * math.sin(cur_yaw)
+        now_mono = time.monotonic()
+
+        # 发布当前定高待命锚点 (ENU) 给 policy_inference_node 驱动专职风场驻留 RL 策略
+        if target_ned_z is None and getattr(self, 'airship_loiter_anchor_pub', None) is not None:
+            anchor_msg = PoseStamped()
+            anchor_msg.header.stamp = self.get_clock().now().to_msg()
+            anchor_msg.header.frame_id = 'map'
+            anchor_msg.pose.position.x = float(cy_base + self.spawn_offset_x)
+            anchor_msg.pose.position.y = float(cx_base + self.spawn_offset_y)
+            anchor_msg.pose.position.z = float(-cz_goal + self.spawn_offset_z)
+            anchor_msg.pose.orientation.w = 1.0
+            self.airship_loiter_anchor_pub.publish(anchor_msg)
+
+        # 优先使用专职智能风场驻留 RL 模型（bionic_airship_hold_rl_policy.pt）：
+        # 自动融合 0~11m/s 实时风场、立方能耗最优与 6 邻机立体避让；未加载或超时则自动无缝回退下方规则兜底。
+        if (
+            target_ned_z is None
+            and self.airship_use_rl_hold
+            and self._rl_hold_cmd_msg is not None
+            and (now_mono - self._rl_hold_cmd_mono_time) <= self.rl_cmd_timeout
+        ):
+            hold_frame = str(getattr(self._rl_hold_cmd_msg.header, 'frame_id', '') or '').strip()
+            v_rl_raw = float(self._rl_hold_cmd_msg.twist.linear.x)
+            vz_enu_rl = float(self._rl_hold_cmd_msg.twist.linear.z)
+            omega_enu_rl = float(self._rl_hold_cmd_msg.twist.angular.z)
+            # 零偏航死区：|omega| < 0.06 rad/s 归零，避免 PX4 偏航积分器把单侧电机拉起推飞飞艇
+            if abs(omega_enu_rl) < 0.06:
+                omega_enu_rl = 0.0
+
+            if hold_frame == 'base_link_3d_hold_gnd':
+                # 新版紧凑驻留 RL 直接输出期望前向地速 (1:1 对齐 PX4 地速环，彻底消除侧飞放大)
+                v_gnd_sp = max(-1.5, min(6.0, v_rl_raw))
+            else:
+                v_gnd_sp = max(-1.5, min(6.0, max(0.0, v_rl_raw) + w_along))
+
+            yawspeed_cmd = max(-0.42, min(0.42, -omega_enu_rl))
+            # 悬停高度节能死区（默认 ±1.8m）：死区内零垂向指令让舵面与推进器彻底休眠；超出死区再温和靠尾翼气动调高
+            dz_hold = cz_goal - cur_z
+            if abs(dz_hold) <= self.airship_hold_z_deadband:
+                vz_ned_cmd = 0.0
+            else:
+                dz_excess = dz_hold - math.copysign(self.airship_hold_z_deadband, dz_hold)
+                vz_ned_cmd = max(-0.45, min(0.45, 0.30 * dz_excess))
+
+            # 45m 外圈防跑远护栏（遵循无反推飞艇真实物理：强风下严禁在逆风侧 180° 掉头或满舵差动飙速！）
+            dx_anchor = cx_base - cur_x
+            dy_anchor = cy_base - cur_y
+            dist_anchor = math.hypot(dx_anchor, dy_anchor)
+            if dist_anchor > 45.0:
+                if wind_mag >= 2.0:
+                    yaw_into_wind = math.atan2(-we, -wn)
+                    ux_w, uy_w = math.cos(yaw_into_wind), math.sin(yaw_into_wind)
+                    rx_w, ry_w = -uy_w, ux_w
+                    e_par = dx_anchor * ux_w + dy_anchor * uy_w
+                    e_perp = dx_anchor * rx_w + dy_anchor * ry_w
+                    if e_par > 10.0:
+                        # 被风吹到下风侧 >10m：保持迎风 + 小幅蟹行角 (±18°)，温和对称前推回心
+                        crab = max(-0.32, min(0.32, math.atan2(e_perp, max(45.0, e_par + 45.0))))
+                        yaw_ref = (yaw_into_wind + crab + math.pi) % (2.0 * math.pi) - math.pi
+                        v_gnd_sp = max(v_gnd_sp, min(3.5, 1.8 + 0.03 * (e_par - 10.0)))
+                    else:
+                        # 在锚点逆风侧超前：严禁 180° 掉头！保持迎风零推力，让来风免费把飞艇吹回锚点
+                        yaw_ref = yaw_into_wind
+                        v_gnd_sp = min(v_gnd_sp, -0.8)
+                    err_w = (yaw_ref - cur_yaw + math.pi) % (2.0 * math.pi) - math.pi
+                    yawspeed_cmd = 0.0 if abs(err_w) <= 0.14 else max(-0.16, min(0.16, 0.35 * err_w))
+                else:
+                    bearing_anchor = math.atan2(dy_anchor, dx_anchor)
+                    err_anchor = (bearing_anchor - cur_yaw + math.pi) % (2.0 * math.pi) - math.pi
+                    if abs(err_anchor) > 0.75:
+                        v_gnd_sp = min(v_gnd_sp, 0.8)
+                        yawspeed_cmd = max(-0.20, min(0.20, 0.35 * err_anchor))
+                    else:
+                        v_gnd_sp = max(v_gnd_sp, min(3.5, 1.8 + 0.03 * (dist_anchor - 45.0)))
+
+            offboard_msg = OffboardControlMode()
+            offboard_msg.position = False
+            offboard_msg.velocity = True
+            offboard_msg.acceleration = False
+            offboard_msg.attitude = False
+            offboard_msg.body_rate = False
+            offboard_msg.timestamp = now_us
+            self.offboard_mode_pub.publish(offboard_msg)
+
+            sp = TrajectorySetpoint()
+            sp.position[0] = float('nan')
+            sp.position[1] = float('nan')
+            sp.position[2] = float('nan')
+            sp.velocity[0] = float(v_gnd_sp * math.cos(cur_yaw))
+            sp.velocity[1] = float(v_gnd_sp * math.sin(cur_yaw))
+            sp.velocity[2] = float(vz_ned_cmd)
+            sp.acceleration[0] = float('nan')
+            sp.acceleration[1] = float('nan')
+            sp.acceleration[2] = float('nan')
+            sp.yaw = float('nan')
+            sp.yawspeed = float(yawspeed_cmd)
+            sp.timestamp = now_us
+            self.setpoint_pub.publish(sp)
+
+            final_cmd_msg = TwistStamped()
+            final_cmd_msg.header.stamp = self.get_clock().now().to_msg()
+            final_cmd_msg.header.frame_id = hold_frame or 'base_link_3d_hold_gnd'
+            final_cmd_msg.twist.linear.x = float(max(0.0, v_gnd_sp))
+            final_cmd_msg.twist.linear.z = float(-vz_ned_cmd)
+            final_cmd_msg.twist.angular.z = float(-yawspeed_cmd)
+            self.final_cmd_pub.publish(final_cmd_msg)
+            return
+
+        # 大风迎风风标节能悬停迟滞状态机：
+        # 当风速 >= airship_weathervane_enter_wind (默认 3.8 m/s) 持续 1.5s 时，切入迎风悬停（空速≈风速，满足 V_a^3 理论最低能耗）；
+        # 若正处于两段式 STOL 起飞爬升/降落滑降阶段 (target_ned_z is not None)，头部空速计已在地面顺桨测得强风，
+        # 立即切入迎风爬降，彻底消除离地过净空层瞬间先落入 1.5s O 形顺时针盘旋导致的满舵右摆头与前窜。
+        if self.airship_wind_energy_opt:
+            if not self._airship_weathervane_active:
+                self._airship_weathervane_exit_since = None
+                self._airship_weathervane_calm_since = None
+                if wind_mag >= self.airship_weathervane_enter_wind:
+                    if target_ned_z is not None:
+                        self._airship_weathervane_active = True
+                        self._airship_weathervane_enter_since = None
+                        self.get_logger().info(
+                            f'🌬️ 强风起降直切【迎风风标爬降】模式 (W={wind_mag:.1f}m/s, 目标 Z={-cz_goal + self.spawn_offset_z:.1f}m)'
+                        )
+                    elif self._airship_weathervane_enter_since is None:
+                        self._airship_weathervane_enter_since = now_mono
+                    elif (now_mono - self._airship_weathervane_enter_since) >= 1.5:
+                        self._airship_weathervane_active = True
+                        self._airship_weathervane_enter_since = None
+                        self.get_logger().info(
+                            f'🌬️ 检测到强风 (W={wind_mag:.1f}m/s >= {self.airship_weathervane_enter_wind:.1f}m/s)，'
+                            f'飞艇切换至【迎风风标节能悬停】模式 (锚点 Z={-cz_goal + self.spawn_offset_z:.1f}m)'
+                        )
+                else:
+                    self._airship_weathervane_enter_since = None
+            else:
+                self._airship_weathervane_enter_since = None
+                if wind_mag <= self.airship_weathervane_exit_wind:
+                    if self._airship_weathervane_exit_since is None:
+                        self._airship_weathervane_exit_since = now_mono
+                    elif (now_mono - self._airship_weathervane_exit_since) >= 8.0:
+                        self._airship_weathervane_active = False
+                        self._airship_weathervane_exit_since = None
+                        self._airship_weathervane_calm_since = None
+                        self.get_logger().info(
+                            f'🌀 风速回落 (W={wind_mag:.1f}m/s <= {self.airship_weathervane_exit_wind:.1f}m/s)，'
+                            f'飞艇恢复{"8字形" if pat == "figure8" else "O形"}定高盘旋待命'
+                        )
+                else:
+                    self._airship_weathervane_exit_since = None
+        else:
+            self._airship_weathervane_active = False
+            self._airship_weathervane_enter_since = None
+            self._airship_weathervane_exit_since = None
+            self._airship_weathervane_calm_since = None
+
+        if self._airship_weathervane_active and wind_mag > 0.5:
+            # 迎风风标节能悬停（Weathervane Station-Keeping）：
+            # 物理要点：飞艇为单向无反推 4 推进器，过大的偏航力矩会触发单侧 40% 油门差动推力把低阻飞艇往前推飞！
+            # 因此：
+            # 1) 机头始终温和迎向来风方向 (atan2(-we, -wn))，±8° 死区内 yawspeed=0 让电机彻底休眠省电；
+            # 2) 仅在被风吹到锚点下风侧 (e_parallel > 5m) 需要顶风前推回心时，才叠加小幅蟹行角 (±18°) 修横向偏移；
+            # 3) 超前于锚点 (e_parallel <= 5m) 时禁止扭头，零推力借风免费退回锚点；
+            # 4) 限制 yawspeed_cmd 幅值，杜绝单侧差动把飞艇推跑。
+            yaw_into_wind = math.atan2(-we, -wn)
+            ux = math.cos(yaw_into_wind)
+            uy = math.sin(yaw_into_wind)
+            rx = -uy  # NED 右手法向（迎风轴顺时针 +90°）
+            ry = ux
+
+            ex_anchor = cx_base - cur_x
+            ey_anchor = cy_base - cur_y
+            e_parallel = ex_anchor * ux + ey_anchor * uy  # >0 表示被风吹到锚点下风侧，需温和顶风前推
+            e_perp = ex_anchor * rx + ey_anchor * ry      # >0 表示锚点在迎风轴右侧
+
+            if e_parallel > 5.0:
+                lat_angle = math.atan2(e_perp, max(45.0, e_parallel + 45.0))
+                crab_des = max(-0.32, min(0.32, lat_angle))
+            else:
+                crab_des = 0.0
+
+            yaw_des = (yaw_into_wind + crab_des + math.pi) % (2.0 * math.pi) - math.pi
+            yaw_err = (yaw_des - cur_yaw + math.pi) % (2.0 * math.pi) - math.pi
+
+            # ±8° (0.14 rad) 航向死区 + 温和偏航角速度限幅，防单侧差动推力把飞艇往前推出去
+            if abs(yaw_err) <= 0.14:
+                yawspeed_cmd = 0.0
+            elif abs(yaw_err) <= 0.85:
+                yawspeed_cmd = max(-0.18, min(0.18, 0.45 * yaw_err))
+            else:
+                yawspeed_cmd = max(-0.35, min(0.35, 0.55 * yaw_err))
+
+            # 纵向前推地速指令：下风偏移超过 5m 才温和顶风前推回心，否则零推力/借风免费归位
+            if e_parallel > 5.0:
+                v_rec_cap = 3.5 if e_parallel > 60.0 else 2.8
+                v_fwd_sp = min(v_rec_cap, 0.10 * (e_parallel - 5.0))
+            elif e_parallel >= -2.0:
+                v_fwd_sp = 0.0
+            else:
+                v_fwd_sp = max(-1.2, 0.06 * e_parallel)
+
+            # 大角度初始迎风掉头期间（|yaw_err| > 1.0 rad）仅给温和保舵空速（封顶 7.0 m/s，禁止 13 m/s 狂飙）
+            if abs(yaw_err) > 1.0:
+                if w_along > 0.5:
+                    v_fwd_sp = min(7.0, max(v_fwd_sp, w_along + 2.5))
+                else:
+                    v_fwd_sp = max(v_fwd_sp, 1.2)
+
+            if target_ned_z is None:
+                dz_hold = cz_goal - cur_z
+                if abs(dz_hold) <= self.airship_hold_z_deadband:
+                    vz_ned_cmd = 0.0
+                else:
+                    dz_excess = dz_hold - math.copysign(self.airship_hold_z_deadband, dz_hold)
+                    vz_ned_cmd = max(-0.45, min(0.45, 0.30 * dz_excess))
+            else:
+                vz_ned_cmd = max(-0.55, min(0.55, 0.45 * (cz_goal - cur_z)))
+
+            offboard_msg = OffboardControlMode()
+            offboard_msg.position = False
+            offboard_msg.velocity = True
+            offboard_msg.acceleration = False
+            offboard_msg.attitude = False
+            offboard_msg.body_rate = False
+            offboard_msg.timestamp = now_us
+            self.offboard_mode_pub.publish(offboard_msg)
+
+            sp = TrajectorySetpoint()
+            sp.position[0] = float('nan')
+            sp.position[1] = float('nan')
+            sp.position[2] = float('nan')
+            sp.velocity[0] = float(v_fwd_sp * math.cos(cur_yaw))
+            sp.velocity[1] = float(v_fwd_sp * math.sin(cur_yaw))
+            sp.velocity[2] = float(vz_ned_cmd)
+            sp.acceleration[0] = float('nan')
+            sp.acceleration[1] = float('nan')
+            sp.acceleration[2] = float('nan')
+            sp.yaw = float('nan')
+            sp.yawspeed = float(yawspeed_cmd)
+            sp.timestamp = now_us
+            self.setpoint_pub.publish(sp)
+
+            # 发布真实前向指令速度（不再叠减估计风速 w_along，彻底杜绝无空速计时的自激正反馈假风）
+            final_cmd_msg = TwistStamped()
+            final_cmd_msg.header.stamp = self.get_clock().now().to_msg()
+            final_cmd_msg.header.frame_id = 'base_link_3d'
+            final_cmd_msg.twist.linear.x = float(max(0.0, v_fwd_sp))
+            final_cmd_msg.twist.linear.z = float(-vz_ned_cmd)
+            final_cmd_msg.twist.angular.z = float(-yawspeed_cmd)
+            self.final_cmd_pub.publish(final_cmd_msg)
+            return
 
         if pat == 'figure8':
             # 8 字形：沿主轴 _airship_loiter_heading 两侧布置两个相切圆环，穿越中心区域时平滑交替绕行
@@ -1594,11 +2177,50 @@ class UsvControlPx4Node(Node):
         dy_l = cur_y - cy_l
         r_cur = math.hypot(dx_l, dy_l)
         theta = math.atan2(dy_l, dx_l) if r_cur > 1.0 else cur_yaw
-        # 切向收敛矢量场：圆外向内收、圆内向外扩、圆上沿切线
-        yaw_des = theta + spin_dir * (math.pi * 0.5 + math.atan2(r_cur - r_des, r_des))
+        # 切向收敛矢量场：圆外向内收、圆内向外扩、圆上沿切线（远距偏离时加大向心收敛角，防止被风吹远兜大圈）
+        radial_gain = 1.65 if r_cur > 1.6 * r_des else 1.0
+        yaw_track_des = theta + spin_dir * (math.pi * 0.5 + math.atan2(radial_gain * (r_cur - r_des), r_des))
+
+        # 实时侧风蟹行角补偿（Track-Angle Guidance）：
+        # 直接利用当前地速航迹角与机头航向之差 (vel_yaw - cur_yaw) 反向修正机头朝向（限幅 ±35°），
+        # 即使风向周期变化或风估计尚未完全收敛，也能让合地速矢量紧贴盘旋圆。
+        crab_comp = 0.0
+        if cur_spd_xy > 2.0:
+            vel_yaw_ned = math.atan2(cur_ve, cur_vn)
+            drift_ned = (vel_yaw_ned - cur_yaw + math.pi) % (2.0 * math.pi) - math.pi
+            if abs(drift_ned) < 1.35:
+                crab_comp = max(-0.62, min(0.62, -0.85 * drift_ned))
+
+        yaw_des = (yaw_track_des + crab_comp + math.pi) % (2.0 * math.pi) - math.pi
         yaw_err = (yaw_des - cur_yaw + math.pi) % (2.0 * math.pi) - math.pi
-        yawspeed_cmd = max(-0.38, min(0.38, 0.70 * yaw_err))
+
+        # 微风/过渡期盘旋保舵调度：
+        # 1) 顺风段确保地速设定值高于当前前向地速与 (w_along + va_min)，防止 PX4 速度环因 vel_sp < v_cur 断油失舵；
+        # 2) 远距回心限速在 11.0 m/s 以内，避免高空速立方律能耗飙升。
+        va_min = max(4.5, float(self.airship_loiter_min_airspeed))
+        v_eff = max(v_loiter, 5.5)
+        yaw_kp = 1.35
+        if self.airship_wind_energy_opt:
+            if w_along > 0.5 or v_fwd_gnd > v_eff + 0.3:
+                v_eff = min(13.0, max(v_eff, w_along + va_min, v_fwd_gnd + 0.35 * va_min))
+            elif wind_mag > 0.5:
+                v_eff = min(10.0, max(v_eff, 5.5 + 0.20 * abs(w_along)))
+
+        yawspeed_cmd = max(-0.85, min(0.85, yaw_kp * yaw_err))
         vz_ned_cmd = max(-0.55, min(0.55, 0.45 * (cz_goal - cur_z)))
+        if self.enable_envelope_pressure_control and self._envelope_governor is not None:
+            p_dec = self._get_airship_pressure_decision()
+            step_dt = 1.0 / max(1.0, float(self.publish_rate))
+            vz_enu_reg = self._envelope_governor.regulate_vertical_velocity_enu(
+                -vz_ned_cmd, self._airship_prev_vz_enu, step_dt, p_dec
+            )
+            self._airship_prev_vz_enu = vz_enu_reg
+            vz_ned_cmd = -vz_enu_reg
+
+        if r_cur > max(60.0, 1.8 * r_des) and abs(yaw_err) < 0.85:
+            v_eff = min(11.0, v_eff + 0.05 * (r_cur - max(60.0, 1.8 * r_des)))
+        # 速度矢量方向相对当前机头限幅 ±45°，确保任何大偏航掉头瞬间都不触发 heading_gate=0 断油失舵
+        vel_dir = cur_yaw + max(-0.78, min(0.78, yaw_err))
 
         offboard_msg = OffboardControlMode()
         offboard_msg.position = False
@@ -1613,9 +2235,8 @@ class UsvControlPx4Node(Node):
         sp.position[0] = float('nan')
         sp.position[1] = float('nan')
         sp.position[2] = float('nan')
-        # 沿期望航迹方向输出巡航速度矢量（兼顾户外侧风抗漂移）
-        sp.velocity[0] = float(v_loiter * math.cos(yaw_des))
-        sp.velocity[1] = float(v_loiter * math.sin(yaw_des))
+        sp.velocity[0] = float(v_eff * math.cos(vel_dir))
+        sp.velocity[1] = float(v_eff * math.sin(vel_dir))
         sp.velocity[2] = float(vz_ned_cmd)
         sp.acceleration[0] = float('nan')
         sp.acceleration[1] = float('nan')
@@ -1624,6 +2245,15 @@ class UsvControlPx4Node(Node):
         sp.yawspeed = float(yawspeed_cmd)
         sp.timestamp = now_us
         self.setpoint_pub.publish(sp)
+
+        # 发布闭环前向指令速度（硬件空速计可用时风估计器直接融合 TAS，不依赖此字段）
+        final_cmd_msg = TwistStamped()
+        final_cmd_msg.header.stamp = self.get_clock().now().to_msg()
+        final_cmd_msg.header.frame_id = 'base_link_3d'
+        final_cmd_msg.twist.linear.x = float(v_eff)
+        final_cmd_msg.twist.linear.z = float(-vz_ned_cmd)
+        final_cmd_msg.twist.angular.z = float(-yawspeed_cmd)
+        self.final_cmd_pub.publish(final_cmd_msg)
 
     def _publish_idle_hold_setpoint(self):
         """
@@ -1743,6 +2373,12 @@ class UsvControlPx4Node(Node):
             self._publish_idle_hold_setpoint()
             return
 
+        # 20Hz 实时到达判定：防止高速载具（如 60km/h 飞艇）在 1Hz 反馈间隙穿过目标圈被漏判
+        if self.target_active and self._check_and_complete_goal_arrival():
+            self._set_barrel_rolling_state(False, 0)
+            self._publish_idle_hold_setpoint()
+            return
+
         self._idle_hold_ned = None
 
         # 姿态动作过期判定
@@ -1818,6 +2454,45 @@ class UsvControlPx4Node(Node):
                     _, z_err = self._calculate_xy_distance_and_z_error()
                     if z_err is not None and math.isfinite(float(z_err)):
                         vd = max(-vz_cap, min(vz_cap, self.rl_z_kp * float(z_err)))
+
+            # 飞艇专属：卫星定位三维地形高度错开避障 + 气囊气压升降速率耦合保护
+            if self._is_airship:
+                p_dec = self._get_airship_pressure_decision()
+                t_dec = self._get_airship_terrain_decision(p_dec.max_safe_climb_speed)
+                if t_dec.require_orbit_climb and self.current_position is not None:
+                    # 前方障碍过近/过陡，当前囊压安全爬升速率不足以直飞越顶 -> 原地安全盘旋爬高
+                    safe_enu_z = self._amsl_to_enu_z(t_dec.min_safe_alt_amsl)
+                    if safe_enu_z is not None:
+                        target_ned_z = self._enu_z_to_ned_z(safe_enu_z)
+                        self._publish_airship_loiter_setpoint(
+                            [float(self.current_position.x), float(self.current_position.y), float(target_ned_z)],
+                            target_ned_z=float(target_ned_z),
+                        )
+                        return
+                vz_enu_eff = -vd
+                if t_dec.active and t_dec.recommended_climb_vz_enu > vz_enu_eff:
+                    vz_enu_eff = float(t_dec.recommended_climb_vz_enu)
+                # 顺地形节能前飞爬升：自动调度前向速度至最省能气动爬升速度 (既激发艇囊气动升力又避开 V^3 高阻区)
+                if t_dec.active and (not t_dec.require_orbit_climb) and t_dec.recommended_max_ground_speed > 0.0:
+                    wn_c = float(self.airship_wind_est_y)
+                    we_c = float(self.airship_wind_est_x)
+                    w_along_c = wn_c * math.cos(cur_heading_ned) + we_c * math.sin(cur_heading_ned)
+                    # 顺风时保留最低保舵空速，防止 X 尾翼失速
+                    min_steer_gnd = max(float(t_dec.recommended_max_ground_speed), w_along_c + 3.5)
+                    v_fwd = min(v_fwd, min_steer_gnd)
+                    vn = v_fwd * math.cos(cur_heading_ned)
+                    ve = v_fwd * math.sin(cur_heading_ned)
+                if self.enable_envelope_pressure_control and self._envelope_governor is not None:
+                    step_dt = 1.0 / max(1.0, float(self.publish_rate))
+                    vz_enu_eff = self._envelope_governor.regulate_vertical_velocity_enu(
+                        vz_enu_eff, self._airship_prev_vz_enu, step_dt, p_dec
+                    )
+                    self._airship_prev_vz_enu = vz_enu_eff
+                    if p_dec.thruster_authority_scale < 0.99:
+                        v_fwd *= float(p_dec.thruster_authority_scale)
+                        vn = v_fwd * math.cos(cur_heading_ned)
+                        ve = v_fwd * math.sin(cur_heading_ned)
+                vd = -vz_enu_eff
 
             now_us = int(self.get_clock().now().nanoseconds / 1000)
             offboard_msg = OffboardControlMode()
@@ -2157,6 +2832,39 @@ class UsvControlPx4Node(Node):
         # 2D 平台：不下发高度，强制 z=0
         if self.platform_mode == '2d':
             setpoint.position[2] = 0.0
+        elif self._is_airship and target is not None and self.current_position is not None:
+            # 飞艇专属 Position 模式：卫星三维地形高度错开 + 囊压耦合高度斜坡（禁止大跨度 Z 跳变伤囊）
+            p_dec = self._get_airship_pressure_decision()
+            t_dec = self._get_airship_terrain_decision(p_dec.max_safe_climb_speed)
+            tgt_enu_z = -float(setpoint.position[2]) + self.spawn_offset_z
+            if t_dec.active and t_dec.min_safe_alt_amsl > -1e5:
+                floor_enu_z = self._amsl_to_enu_z(t_dec.min_safe_alt_amsl)
+                if floor_enu_z is not None:
+                    tgt_enu_z = max(tgt_enu_z, floor_enu_z)
+                if t_dec.require_orbit_climb and floor_enu_z is not None:
+                    target_ned_z = self._enu_z_to_ned_z(floor_enu_z)
+                    self._publish_airship_loiter_setpoint(
+                        [float(self.current_position.x), float(self.current_position.y), float(target_ned_z)],
+                        target_ned_z=float(target_ned_z),
+                    )
+                    return
+            if self.enable_envelope_pressure_control and self._envelope_governor is not None:
+                cur_enu_z = self._current_enu_z()
+                if cur_enu_z is not None:
+                    dt_pos = 1.0 / max(1.0, float(self.publish_rate))
+                    self._pos_z_ramp_enu, self._airship_prev_vz_enu = self._envelope_governor.step_position_z_ramp_enu(
+                        current_z_enu=cur_enu_z,
+                        target_z_enu=tgt_enu_z,
+                        ramp_z_enu=self._pos_z_ramp_enu,
+                        prev_vz_enu=self._airship_prev_vz_enu,
+                        dt=dt_pos,
+                        decision=p_dec,
+                    )
+                    setpoint.position[2] = self._enu_z_to_ned_z(self._pos_z_ramp_enu)
+                else:
+                    setpoint.position[2] = self._enu_z_to_ned_z(tgt_enu_z)
+            else:
+                setpoint.position[2] = self._enu_z_to_ned_z(tgt_enu_z)
         
         # 速度设为 NaN（使用位置控制）
         setpoint.velocity[0] = float('nan')

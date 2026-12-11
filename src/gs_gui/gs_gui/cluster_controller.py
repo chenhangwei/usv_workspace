@@ -195,6 +195,34 @@ class ClusterController:
         total_usvs, acked_usvs, ack_rate = self._calculate_progress_metrics(cluster_usv_list)
         self._emit_progress_update(total_usvs, acked_usvs, ack_rate)
 
+    def _is_bionic_airship(self, usv_id: str) -> bool:
+        """判断指定载具是否为 28m 仿生飞艇（需在 OFFBOARD 下执行机载智能风场悬停，不能切 PX4 原生 HOLD）。"""
+        st = getattr(self.node, 'usv_states', {}).get(usv_id, {}) or {}
+        vt = str(
+            st.get('vehicle_type')
+            or getattr(self.node, '_usv_vehicle_type', {}).get(usv_id, '')
+        ).strip().lower()
+        return vt in ('bionic_airship', 'airship')
+
+    def _send_cancel_navigation(self, usv_id: str) -> None:
+        """发送 cancel_navigation (暂停当前导航并保持 OFFBOARD 悬停)，不清除地面站目标缓存以便恢复任务。"""
+        from std_msgs.msg import Bool
+        usv_mgr = getattr(self.node, 'usv_manager', None)
+        if usv_mgr is None:
+            return
+        pub = getattr(usv_mgr, 'cancel_navigation_pubs', {}).get(usv_id)
+        if pub is None:
+            pub = getattr(usv_mgr, 'stop_navigation_pubs', {}).get(usv_id)
+        if pub is None:
+            return
+        cancel_msg = Bool()
+        cancel_msg.data = True
+        try:
+            self.node.publish_queue.put_nowait((pub, cancel_msg))
+            self.node.get_logger().info(f"⏸️ 发送暂停悬停指令 (cancel_navigation) 到飞艇 {usv_id}（保持 OFFBOARD 智能风场悬停）")
+        except Exception as e:
+            self.node.get_logger().error(f"发送暂停悬停指令失败 {usv_id}: {e}")
+
     def _reset_cluster_task(self, target_state: ClusterTaskState, reason: str, cancel_active: bool = True) -> None:
         """统一重置集群任务状态。"""
         usv_ids_to_hold = []
@@ -214,14 +242,20 @@ class ClusterController:
         self._set_state(target_state, reason)
         self._emit_current_progress([])
         
-        # 任务停止或完成后，将所有参与的USV设置为HOLD模式
-        # 注意：这里直接调用模式切换，不通过 hold_command 信号，
-        # 因为 _cancel_active_goal 已经发送了 stop_navigation 消息，
-        # 不需要再发送 cancel_navigation (暂停) 消息
+        # 任务停止或完成后，将非飞艇 USV 设置为 HOLD 模式；
+        # 仿生飞艇保持 OFFBOARD 模式，由机载 stop_navigation 触发智能风场悬停（不切 PX4 原生 AUTO.LOITER）
         if usv_ids_to_hold and target_state in (ClusterTaskState.IDLE, ClusterTaskState.COMPLETED):
-            self.node.get_logger().info(f"集群任务{target_state.value}，将 {len(usv_ids_to_hold)} 个USV设置为HOLD模式")
-            # 直接调用模式切换，不发送额外的取消导航消息
-            self.node.command_processor._set_mode_for_usvs(usv_ids_to_hold, "HOLD")
+            non_airship_ids = [uid for uid in usv_ids_to_hold if not self._is_bionic_airship(uid)]
+            airship_ids = [uid for uid in usv_ids_to_hold if self._is_bionic_airship(uid)]
+            if non_airship_ids:
+                self.node.get_logger().info(
+                    f"集群任务{target_state.value}，将 {len(non_airship_ids)} 个载具设置为HOLD模式"
+                )
+                self.node.command_processor._set_mode_for_usvs(non_airship_ids, "HOLD")
+            if airship_ids:
+                self.node.get_logger().info(
+                    f"集群任务{target_state.value}，{len(airship_ids)} 艘飞艇保持 OFFBOARD 智能风场悬停"
+                )
             # 更新导航状态显示为"已停止"
             for usv_id in usv_ids_to_hold:
                 self.node.ros_signal.nav_status_update.emit(usv_id, "已停止")
@@ -1016,14 +1050,19 @@ class ClusterController:
 
         self._set_state(ClusterTaskState.PAUSED, "用户请求暂停")
 
-        # 仅切换到 HOLD 模式，不发送 stop_navigation
+        # 非飞艇载具切换到 HOLD 模式；仿生飞艇保持 OFFBOARD 并下发 cancel_navigation 进入机载智能风场悬停
         hold_usvs = list(self.node._usv_nav_target_cache.keys())
         if hold_usvs:
-            self.node.command_processor._set_mode_for_usvs(hold_usvs, "HOLD")
+            non_airship_ids = [uid for uid in hold_usvs if not self._is_bionic_airship(uid)]
+            airship_ids = [uid for uid in hold_usvs if self._is_bionic_airship(uid)]
+            if non_airship_ids:
+                self.node.command_processor._set_mode_for_usvs(non_airship_ids, "HOLD")
+            for uid in airship_ids:
+                self._send_cancel_navigation(uid)
             for usv_id in hold_usvs:
                 self.node.ros_signal.nav_status_update.emit(usv_id, "已暂停")
 
-        self.node.get_logger().info(f"集群任务已暂停，{len(hold_usvs)} 艘 USV 进入 HOLD 模式")
+        self.node.get_logger().info(f"集群任务已暂停，{len(hold_usvs)} 艘载具进入暂停悬停状态")
 
     def resume_cluster_task(self):
         """
